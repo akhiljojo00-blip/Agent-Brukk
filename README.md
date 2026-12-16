@@ -94,6 +94,17 @@ npm run build:server
 npm run build:web
 ```
 
+### 5. Run Permanently in Background (Windows)
+Register Agent Brukk as a silent Windows Scheduled Task (`AgentBrukkServer`, no admin elevation required) so the installed PWA desktop icon works anytime without opening a terminal:
+
+```powershell
+# Install & start background server (builds if needed and verifies :3002/api/health)
+powershell -ExecutionPolicy Bypass -File scripts\Install-Agent-Brukk-Service.ps1
+
+# Stop & remove background server
+powershell -ExecutionPolicy Bypass -File scripts\Uninstall-Agent-Brukk-Service.ps1
+```
+
 ---
 
 ### Agent Brukk Eval Results
