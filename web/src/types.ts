@@ -1,5 +1,6 @@
 export type ProviderId = 'google' | 'nvidia' | 'groq' | 'openrouter' | 'ollama';
 export type TaskRole = 'architect' | 'code' | 'fast';
+export type AgentMode = 'plan' | 'build';
 
 export interface ModelCooldown {
   until: number;
@@ -55,16 +56,73 @@ export interface FailoverAttempt {
   latencyMs: number;
 }
 
-export interface TestChatResponse {
-  content: string;
-  toolCalls: unknown[];
+export interface FileTreeNode {
+  name: string;
+  path: string;
+  type: 'file' | 'directory';
+  children?: FileTreeNode[];
+}
+
+export interface SavedPlan {
+  title: string;
+  summary: string;
+  steps: string[];
+  targetFiles: string[];
+  markdown: string;
+  updatedAt: string;
+}
+
+export interface WorkspaceResponse {
+  root: string;
+  tree: FileTreeNode[];
+  plan: SavedPlan | null;
+}
+
+export type AgentEvent =
+  | { type: 'thinking'; step: number; mode: AgentMode; role: TaskRole }
+  | { type: 'router_failover'; step: number; attempts: FailoverAttempt[] }
+  | {
+      type: 'telemetry';
+      step: number;
+      providerId: ProviderId;
+      modelId: string;
+      displayName: string;
+      usage: { promptTokens: number; completionTokens: number; totalTokens: number } | null;
+      trace: FailoverAttempt[];
+    }
+  | { type: 'tool_call'; step: number; id: string; name: string; args: unknown }
+  | { type: 'tool_result'; step: number; id: string; name: string; ok: boolean; output: string }
+  | { type: 'plan_ready'; plan: SavedPlan }
+  | { type: 'diff_applied'; path: string; preview: string }
+  | {
+      type: 'terminal_output';
+      command: string;
+      stdout: string;
+      stderr: string;
+      exitCode: number | null;
+      timedOut: boolean;
+    }
+  | { type: 'message'; content: string; providerId: ProviderId; modelId: string }
+  | { type: 'error'; error: string }
+  | { type: 'done'; stepsUsed: number; reason: 'completed' | 'max_steps' | 'aborted' };
+
+export interface TerminalEntry {
+  id: string;
+  command: string;
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  timedOut: boolean;
+  timestamp: string;
+}
+
+export interface TelemetryEntry {
+  id: string;
+  step: number;
   providerId: ProviderId;
   modelId: string;
   displayName: string;
-  usage: {
-    promptTokens: number;
-    completionTokens: number;
-    totalTokens: number;
-  } | null;
+  usage: { promptTokens: number; completionTokens: number; totalTokens: number } | null;
   trace: FailoverAttempt[];
+  timestamp: string;
 }

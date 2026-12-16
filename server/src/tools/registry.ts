@@ -1,0 +1,253 @@
+import type OpenAI from 'openai';
+import type { SavedPlan } from './planStore.js';
+import {
+  ListDirSchema,
+  ReadFileSchema,
+  SavePlanSchema,
+  SearchCodeSchema,
+  executeListDir,
+  executeReadFile,
+  executeSavePlan,
+  executeSearchCode,
+} from './readTools.js';
+import {
+  ApplyDiffSchema,
+  CreateFileSchema,
+  RunCommandSchema,
+  executeApplyDiff,
+  executeCreateFile,
+  executeRunCommand,
+} from './writeTools.js';
+
+export type AgentMode = 'plan' | 'build';
+
+const PLAN_MODE_TOOLS = new Set(['list_dir', 'read_file', 'search_code', 'save_plan']);
+const BUILD_MODE_TOOLS = new Set([
+  'list_dir',
+  'read_file',
+  'search_code',
+  'apply_diff',
+  'create_file',
+  'run_command',
+]);
+
+const ALL_TOOL_SCHEMAS: Record<string, OpenAI.Chat.Completions.ChatCompletionTool> = {
+  list_dir: {
+    type: 'function',
+    function: {
+      name: 'list_dir',
+      description: 'List files and subdirectories in the target workspace (respects .agentignore).',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: {
+            type: 'string',
+            description: 'Relative directory path inside workspace (defaults to ".").',
+          },
+        },
+      },
+    },
+  },
+  read_file: {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read a file from the workspace with line numbers.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative file path inside workspace.' },
+          startLine: { type: 'integer', description: 'Optional 1-based start line.' },
+          endLine: { type: 'integer', description: 'Optional 1-based end line.' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  search_code: {
+    type: 'function',
+    function: {
+      name: 'search_code',
+      description: 'Search for text or regex across non-ignored workspace files.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: 'Search text or regular expression.' },
+          path: { type: 'string', description: 'Relative subdirectory to search (default ".").' },
+          isRegex: { type: 'boolean', description: 'Treat query as regex (default false).' },
+        },
+        required: ['query'],
+      },
+    },
+  },
+  save_plan: {
+    type: 'function',
+    function: {
+      name: 'save_plan',
+      description:
+        'Save a structured implementation plan for user approval before switching to Build Mode.',
+      parameters: {
+        type: 'object',
+        properties: {
+          title: { type: 'string', description: 'Short plan title.' },
+          summary: { type: 'string', description: 'Concise overview of the approach.' },
+          steps: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Ordered implementation steps.',
+          },
+          targetFiles: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Files that will be created or modified.',
+          },
+        },
+        required: ['title', 'summary', 'steps'],
+      },
+    },
+  },
+  apply_diff: {
+    type: 'function',
+    function: {
+      name: 'apply_diff',
+      description:
+        'Apply an exact search-and-replace block edit to an existing file in the workspace.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative file path.' },
+          search: { type: 'string', description: 'Exact existing block of text to replace.' },
+          replace: { type: 'string', description: 'Replacement block of text.' },
+        },
+        required: ['path', 'search', 'replace'],
+      },
+    },
+  },
+  create_file: {
+    type: 'function',
+    function: {
+      name: 'create_file',
+      description: 'Create or overwrite a file in the workspace.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative file path.' },
+          content: { type: 'string', description: 'Full file content.' },
+          overwrite: { type: 'boolean', description: 'Overwrite if file exists (default true).' },
+        },
+        required: ['path', 'content'],
+      },
+    },
+  },
+  run_command: {
+    type: 'function',
+    function: {
+      name: 'run_command',
+      description: 'Execute a shell command inside the workspace (30s timeout).',
+      parameters: {
+        type: 'object',
+        properties: {
+          command: { type: 'string', description: 'Shell command to execute.' },
+          cwd: { type: 'string', description: 'Optional relative working directory.' },
+        },
+        required: ['command'],
+      },
+    },
+  },
+};
+
+export function getOpenAIToolsForMode(
+  mode: AgentMode,
+): OpenAI.Chat.Completions.ChatCompletionTool[] {
+  const allowed = mode === 'plan' ? PLAN_MODE_TOOLS : BUILD_MODE_TOOLS;
+  return Array.from(allowed).map((name) => ALL_TOOL_SCHEMAS[name]);
+}
+
+export interface ToolExecutionResult {
+  ok: boolean;
+  output: string;
+  plan?: SavedPlan;
+  diff?: { path: string; preview: string };
+  terminal?: {
+    command: string;
+    stdout: string;
+    stderr: string;
+    exitCode: number | null;
+    timedOut: boolean;
+  };
+}
+
+export async function executeModeGatedTool(
+  mode: AgentMode,
+  name: string,
+  rawArgs: unknown,
+  signal?: AbortSignal,
+): Promise<ToolExecutionResult> {
+  const allowed = mode === 'plan' ? PLAN_MODE_TOOLS : BUILD_MODE_TOOLS;
+  if (!allowed.has(name)) {
+    return {
+      ok: false,
+      output: `Security/Mode Gate: Tool "${name}" is disabled in "${mode}" mode.`,
+    };
+  }
+
+  try {
+    switch (name) {
+      case 'list_dir': {
+        const parsed = ListDirSchema.parse(rawArgs ?? {});
+        return { ok: true, output: executeListDir(parsed) };
+      }
+      case 'read_file': {
+        const parsed = ReadFileSchema.parse(rawArgs);
+        return { ok: true, output: executeReadFile(parsed) };
+      }
+      case 'search_code': {
+        const parsed = SearchCodeSchema.parse(rawArgs);
+        return { ok: true, output: executeSearchCode(parsed) };
+      }
+      case 'save_plan': {
+        const parsed = SavePlanSchema.parse(rawArgs);
+        const res = executeSavePlan(parsed);
+        return { ok: true, output: res.output, plan: res.plan };
+      }
+      case 'apply_diff': {
+        const parsed = ApplyDiffSchema.parse(rawArgs);
+        const res = executeApplyDiff(parsed);
+        return {
+          ok: true,
+          output: res.output,
+          diff: { path: res.relativePath, preview: res.diffPreview },
+        };
+      }
+      case 'create_file': {
+        const parsed = CreateFileSchema.parse(rawArgs);
+        const res = executeCreateFile(parsed);
+        return {
+          ok: true,
+          output: res.output,
+          diff: { path: res.relativePath, preview: res.diffPreview },
+        };
+      }
+      case 'run_command': {
+        const parsed = RunCommandSchema.parse(rawArgs);
+        const res = await executeRunCommand(parsed, signal);
+        return {
+          ok: !res.timedOut && res.exitCode === 0,
+          output: res.output,
+          terminal: {
+            command: res.command,
+            stdout: res.stdout,
+            stderr: res.stderr,
+            exitCode: res.exitCode,
+            timedOut: res.timedOut,
+          },
+        };
+      }
+      default:
+        return { ok: false, output: `Unknown tool "${name}".` };
+    }
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Tool execution failed';
+    return { ok: false, output: `Tool error (${name}): ${message}` };
+  }
+}

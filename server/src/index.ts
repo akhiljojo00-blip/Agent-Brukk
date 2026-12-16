@@ -1,6 +1,13 @@
 import cors from 'cors';
 import express from 'express';
 import { z } from 'zod';
+import { runAgentLoop } from './core/loop.js';
+import {
+  GuardrailError,
+  getWorkspaceRoot,
+  listWorkspaceTree,
+  setWorkspaceRoot,
+} from './guardrails/workspace.js';
 import {
   deleteProviderCredential,
   getProviderCredentialMeta,
@@ -14,6 +21,7 @@ import {
   validateProviderCredential,
 } from './providers.js';
 import { smartRouter } from './router.js';
+import { getActivePlan } from './tools/planStore.js';
 
 const app = express();
 const PORT = Number(process.env.PORT ?? 3002);
@@ -39,8 +47,113 @@ const TestChatSchema = z.object({
   requireTools: z.boolean().default(false),
 });
 
+const WorkspaceSchema = z.object({
+  path: z.string().trim().min(1, 'Workspace path is required').max(1024),
+});
+
+const AgentRunSchema = z.object({
+  prompt: z.string().trim().min(1, 'Prompt is required').max(32000),
+  mode: z.enum(['plan', 'build']).default('plan'),
+  maxSteps: z.number().int().min(1).max(30).default(15),
+  history: z
+    .array(
+      z.object({
+        role: z.enum(['user', 'assistant']),
+        content: z.string().max(16000),
+      }),
+    )
+    .max(20)
+    .optional(),
+});
+
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'forge-agent-server', timestamp: new Date().toISOString() });
+});
+
+app.get('/api/workspace', (_req, res) => {
+  res.json({
+    root: getWorkspaceRoot(),
+    tree: listWorkspaceTree(3),
+    plan: getActivePlan(),
+  });
+});
+
+app.post('/api/workspace', (req, res) => {
+  const parsed = WorkspaceSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid workspace path' });
+    return;
+  }
+
+  try {
+    const root = setWorkspaceRoot(parsed.data.path);
+    res.json({
+      root,
+      tree: listWorkspaceTree(3),
+      plan: getActivePlan(),
+    });
+  } catch (err: unknown) {
+    const status = err instanceof GuardrailError ? 400 : 500;
+    res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to set workspace' });
+  }
+});
+
+app.get('/api/workspace/tree', (_req, res) => {
+  res.json({
+    root: getWorkspaceRoot(),
+    tree: listWorkspaceTree(3),
+  });
+});
+
+app.get('/api/plan', (_req, res) => {
+  res.json({ plan: getActivePlan() });
+});
+
+app.post('/api/agent/run', async (req, res) => {
+  const parsed = AgentRunSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid agent request' });
+    return;
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders?.();
+
+  const abortController = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  });
+
+  const emit = (event: unknown) => {
+    if (res.writableEnded) return;
+    res.write(`data: ${JSON.stringify(event)}\n\n`);
+  };
+
+  try {
+    await runAgentLoop(
+      {
+        prompt: parsed.data.prompt,
+        mode: parsed.data.mode,
+        maxSteps: parsed.data.maxSteps,
+        history: parsed.data.history,
+        signal: abortController.signal,
+      },
+      emit,
+    );
+  } catch (err: unknown) {
+    emit({
+      type: 'error',
+      error: err instanceof Error ? err.message : 'Agent loop failed',
+    });
+  } finally {
+    if (!res.writableEnded) {
+      res.end();
+    }
+  }
 });
 
 app.get('/api/providers', (_req, res) => {

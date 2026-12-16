@@ -1,51 +1,83 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
   CheckCircle2,
-  Cpu,
+  FileText,
   FolderTree,
   Hammer,
   KeyRound,
   Loader2,
-  Play,
+  RefreshCw,
   Send,
   Shield,
+  Square,
   Terminal,
   Wrench,
-  Zap,
 } from 'lucide-react';
-import { fetchProviders, runTestCompletion } from './api';
+import {
+  fetchProviders,
+  fetchWorkspace,
+  setWorkspacePath,
+  streamAgentRun,
+} from './api';
+import { FileTree } from './components/FileTree';
 import { ModelSettingsModal } from './components/ModelSettingsModal';
-import type { ProviderInfo, TaskRole, TestChatResponse } from './types';
+import { PlanApprovalCard } from './components/PlanApprovalCard';
+import { ToolCallCard } from './components/ToolCallCard';
+import type {
+  AgentMode,
+  FileTreeNode,
+  ProviderInfo,
+  SavedPlan,
+  TelemetryEntry,
+  TerminalEntry,
+} from './types';
 
-interface ConsoleEntry {
-  id: string;
-  prompt: string;
-  role: TaskRole;
-  requireTools: boolean;
-  result?: TestChatResponse;
-  error?: string;
-  createdAt: string;
-}
+type StreamItem =
+  | { id: string; kind: 'user'; content: string; mode: AgentMode; timestamp: string }
+  | {
+      id: string;
+      kind: 'tool';
+      name: string;
+      args: unknown;
+      status: 'running' | 'ok' | 'error';
+      output?: string;
+    }
+  | { id: string; kind: 'diff'; path: string; preview: string }
+  | { id: string; kind: 'plan'; plan: SavedPlan }
+  | { id: string; kind: 'assistant'; content: string; providerId: string; modelId: string }
+  | { id: string; kind: 'failover'; message: string }
+  | { id: string; kind: 'error'; error: string };
 
-const ROLE_META: Record<TaskRole, { label: string; description: string }> = {
-  architect: { label: 'Architect', description: 'Planning, system design & deep reasoning' },
-  code: { label: 'Code', description: 'Implementation, refactoring & diffs' },
-  fast: { label: 'Fast', description: 'Quick lookups, summaries & lightweight checks' },
-};
+type RightTab = 'plan' | 'terminal' | 'telemetry';
 
 export function App() {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
-  const [loadingProviders, setLoadingProviders] = useState(true);
   const [serverError, setServerError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  const [role, setRole] = useState<TaskRole>('code');
-  const [requireTools, setRequireTools] = useState(false);
+  // Workspace & Mode
+  const [workspaceInput, setWorkspaceInput] = useState('');
+  const [workspaceRoot, setWorkspaceRoot] = useState('');
+  const [workspaceTree, setWorkspaceTree] = useState<FileTreeNode[]>([]);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [savingWorkspace, setSavingWorkspace] = useState(false);
+  const [mode, setMode] = useState<AgentMode>('plan');
+
+  // Agent stream
   const [prompt, setPrompt] = useState('');
   const [running, setRunning] = useState(false);
-  const [entries, setEntries] = useState<ConsoleEntry[]>([]);
+  const [thinkingLabel, setThinkingLabel] = useState<string | null>(null);
+  const [streamItems, setStreamItems] = useState<StreamItem[]>([]);
+  const abortRef = useRef<AbortController | null>(null);
+  const streamEndRef = useRef<HTMLDivElement | null>(null);
+
+  // Right pane tabs
+  const [rightTab, setRightTab] = useState<RightTab>('plan');
+  const [activePlan, setActivePlan] = useState<SavedPlan | null>(null);
+  const [terminalLogs, setTerminalLogs] = useState<TerminalEntry[]>([]);
+  const [telemetryLogs, setTelemetryLogs] = useState<TelemetryEntry[]>([]);
 
   const loadProviders = useCallback(async () => {
     try {
@@ -56,51 +88,254 @@ export function App() {
       setServerError(
         err instanceof Error ? err.message : 'Unable to reach Forge Agent server on :3002',
       );
-    } finally {
-      setLoadingProviders(false);
+    }
+  }, []);
+
+  const loadWorkspace = useCallback(async () => {
+    try {
+      const ws = await fetchWorkspace();
+      setWorkspaceRoot(ws.root);
+      setWorkspaceInput(ws.root);
+      setWorkspaceTree(ws.tree);
+      if (ws.plan) setActivePlan(ws.plan);
+      setWorkspaceError(null);
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Failed to load workspace');
     }
   }, []);
 
   useEffect(() => {
     void loadProviders();
-  }, [loadProviders]);
+    void loadWorkspace();
+  }, [loadProviders, loadWorkspace]);
+
+  useEffect(() => {
+    streamEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [streamItems, thinkingLabel]);
 
   const activeModels = providers.flatMap((p) => p.models.filter((m) => m.active));
   const configuredProvidersCount = providers.filter((p) => p.configured).length;
-  const roleCandidates = activeModels.filter(
-    (m) => m.roles.includes(role) && (!requireTools || m.supportsTools),
+
+  async function handleSetWorkspace(e: React.FormEvent) {
+    e.preventDefault();
+    if (!workspaceInput.trim()) return;
+    setSavingWorkspace(true);
+    setWorkspaceError(null);
+    try {
+      const ws = await setWorkspacePath(workspaceInput.trim());
+      setWorkspaceRoot(ws.root);
+      setWorkspaceInput(ws.root);
+      setWorkspaceTree(ws.tree);
+      setActivePlan(ws.plan);
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : 'Invalid workspace path');
+    } finally {
+      setSavingWorkspace(false);
+    }
+  }
+
+  const executeAgentTurn = useCallback(
+    async (userPrompt: string, targetMode: AgentMode) => {
+      if (running) return;
+      const trimmed = userPrompt.trim();
+      if (!trimmed) return;
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setRunning(true);
+      setThinkingLabel(`Step 1 · ${targetMode === 'plan' ? 'Architect' : 'Code'} thinking...`);
+
+      const history = streamItems
+        .filter(
+          (item): item is Extract<StreamItem, { kind: 'user' | 'assistant' }> =>
+            item.kind === 'user' || item.kind === 'assistant',
+        )
+        .map((item) => ({
+          role: item.kind === 'user' ? ('user' as const) : ('assistant' as const),
+          content: item.content,
+        }));
+
+      setStreamItems((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          kind: 'user',
+          content: trimmed,
+          mode: targetMode,
+          timestamp: new Date().toLocaleTimeString(),
+        },
+      ]);
+
+      try {
+        await streamAgentRun(
+          { prompt: trimmed, mode: targetMode, maxSteps: 15, history },
+          (event) => {
+            switch (event.type) {
+              case 'thinking':
+                setThinkingLabel(
+                  `Step ${event.step} · ${event.role} (${event.mode} mode)...`,
+                );
+                break;
+
+              case 'router_failover': {
+                const failed = event.attempts
+                  .map((a) => `${a.providerId}:${a.modelId} (${a.statusCode ?? 'ERR'})`)
+                  .join(', ');
+                setStreamItems((prev) => [
+                  ...prev,
+                  {
+                    id: crypto.randomUUID(),
+                    kind: 'failover',
+                    message: `Step ${event.step}: Failover triggered from ${failed}`,
+                  },
+                ]);
+                break;
+              }
+
+              case 'telemetry':
+                setTelemetryLogs((prev) => [
+                  {
+                    id: crypto.randomUUID(),
+                    step: event.step,
+                    providerId: event.providerId,
+                    modelId: event.modelId,
+                    displayName: event.displayName,
+                    usage: event.usage,
+                    trace: event.trace,
+                    timestamp: new Date().toLocaleTimeString(),
+                  },
+                  ...prev,
+                ]);
+                break;
+
+              case 'tool_call':
+                setStreamItems((prev) => [
+                  ...prev,
+                  {
+                    id: event.id,
+                    kind: 'tool',
+                    name: event.name,
+                    args: event.args,
+                    status: 'running',
+                  },
+                ]);
+                break;
+
+              case 'tool_result':
+                setStreamItems((prev) =>
+                  prev.map((item) =>
+                    item.kind === 'tool' && item.id === event.id
+                      ? {
+                          ...item,
+                          status: event.ok ? 'ok' : 'error',
+                          output: event.output,
+                        }
+                      : item,
+                  ),
+                );
+                break;
+
+              case 'plan_ready':
+                setActivePlan(event.plan);
+                setRightTab('plan');
+                setStreamItems((prev) => [
+                  ...prev,
+                  { id: crypto.randomUUID(), kind: 'plan', plan: event.plan },
+                ]);
+                break;
+
+              case 'diff_applied':
+                setStreamItems((prev) => [
+                  ...prev,
+                  {
+                    id: crypto.randomUUID(),
+                    kind: 'diff',
+                    path: event.path,
+                    preview: event.preview,
+                  },
+                ]);
+                void loadWorkspace();
+                break;
+
+              case 'terminal_output':
+                setTerminalLogs((prev) => [
+                  {
+                    id: crypto.randomUUID(),
+                    command: event.command,
+                    stdout: event.stdout,
+                    stderr: event.stderr,
+                    exitCode: event.exitCode,
+                    timedOut: event.timedOut,
+                    timestamp: new Date().toLocaleTimeString(),
+                  },
+                  ...prev,
+                ]);
+                setRightTab('terminal');
+                break;
+
+              case 'message':
+                setStreamItems((prev) => [
+                  ...prev,
+                  {
+                    id: crypto.randomUUID(),
+                    kind: 'assistant',
+                    content: event.content,
+                    providerId: event.providerId,
+                    modelId: event.modelId,
+                  },
+                ]);
+                break;
+
+              case 'error':
+                setStreamItems((prev) => [
+                  ...prev,
+                  { id: crypto.randomUUID(), kind: 'error', error: event.error },
+                ]);
+                break;
+
+              case 'done':
+                setThinkingLabel(null);
+                break;
+            }
+          },
+          controller.signal,
+        );
+      } catch (err) {
+        if ((err as Error).name !== 'AbortError') {
+          setStreamItems((prev) => [
+            ...prev,
+            {
+              id: crypto.randomUUID(),
+              kind: 'error',
+              error: err instanceof Error ? err.message : 'Agent stream failed',
+            },
+          ]);
+        }
+      } finally {
+        setRunning(false);
+        setThinkingLabel(null);
+        abortRef.current = null;
+        void loadProviders();
+        void loadWorkspace();
+      }
+    },
+    [running, streamItems, loadProviders, loadWorkspace],
   );
 
-  async function handleRunTest(e: React.FormEvent) {
+  function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
-    const trimmed = prompt.trim();
-    if (!trimmed || running) return;
+    if (!prompt.trim() || running) return;
+    const text = prompt;
+    setPrompt('');
+    void executeAgentTurn(text, mode);
+  }
 
-    setRunning(true);
-    const id = crypto.randomUUID();
-    const createdAt = new Date().toLocaleTimeString();
-
-    try {
-      const result = await runTestCompletion({ prompt: trimmed, role, requireTools });
-      setEntries((prev) => [{ id, prompt: trimmed, role, requireTools, result, createdAt }, ...prev]);
-      setPrompt('');
-      await loadProviders();
-    } catch (err) {
-      setEntries((prev) => [
-        {
-          id,
-          prompt: trimmed,
-          role,
-          requireTools,
-          error: err instanceof Error ? err.message : 'Routed completion failed',
-          createdAt,
-        },
-        ...prev,
-      ]);
-      await loadProviders();
-    } finally {
-      setRunning(false);
-    }
+  function handleApproveAndBuild(plan: SavedPlan) {
+    setMode('build');
+    void executeAgentTurn(
+      `Execute the approved plan "${plan.title}" step by step. Apply changes carefully and verify with run_command where appropriate.`,
+      'build',
+    );
   }
 
   return (
@@ -119,9 +354,24 @@ export function App() {
 
           <span className="hidden h-4 w-px bg-[#242C37] sm:inline-block" />
 
-          <span className="hidden items-center gap-1.5 rounded bg-[#1A2028] px-2 py-0.5 font-mono text-[11px] text-[#8B949E] sm:inline-flex">
-            <Shield className="h-3 w-3 text-[#34D399]" />
-            Plan Mode (Phase 1 Router)
+          <span
+            className={`hidden items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[11px] sm:inline-flex ${
+              mode === 'plan'
+                ? 'bg-[#34D399]/10 text-[#34D399]'
+                : 'bg-[#E58A3C]/15 text-[#E58A3C]'
+            }`}
+          >
+            {mode === 'plan' ? (
+              <>
+                <Shield className="h-3 w-3" />
+                Plan Mode (Read-only)
+              </>
+            ) : (
+              <>
+                <Wrench className="h-3 w-3" />
+                Build Mode (Write + Exec)
+              </>
+            )}
           </span>
         </div>
 
@@ -132,9 +382,7 @@ export function App() {
                 activeModels.length > 0 ? 'bg-[#34D399]' : 'bg-[#FBBF24]'
               }`}
             />
-            <span>
-              {activeModels.length} active {activeModels.length === 1 ? 'model' : 'models'}
-            </span>
+            <span>{activeModels.length} active models</span>
           </div>
 
           <button
@@ -145,7 +393,7 @@ export function App() {
             <KeyRound className="h-3.5 w-3.5 text-[#E58A3C]" />
             Model Settings
             {configuredProvidersCount > 0 && (
-              <span className="rounded bg-[#E58A3C]/15 px-1.5 py-0.2 font-mono text-[10px] text-[#E58A3C]">
+              <span className="rounded bg-[#E58A3C]/15 px-1.5 font-mono text-[10px] text-[#E58A3C]">
                 {configuredProvidersCount}
               </span>
             )}
@@ -155,90 +403,99 @@ export function App() {
 
       {/* Main 3-Pane Workspace */}
       <div className="flex min-h-0 flex-1">
-        {/* Left Pane: Workspace & Providers Summary */}
-        <aside className="hidden w-64 shrink-0 flex-col border-r border-[#242C37] bg-[#13171D] lg:flex">
-          <div className="flex items-center gap-2 border-b border-[#242C37] px-3.5 py-2.5 text-xs font-medium text-[#8B949E]">
-            <FolderTree className="h-3.5 w-3.5 text-[#E58A3C]" />
-            Workspace
-          </div>
-
-          <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
-            <div className="rounded-md border border-[#242C37] bg-[#0D1014] p-3">
-              <p className="font-mono text-xs font-medium text-[#E6EDF3]">forge-agent</p>
-              <p className="mt-1 text-[11px] text-[#8B949E]">
-                Phase 1: Multi-provider OpenAI-compatible router &amp; encrypted local key store.
-              </p>
-            </div>
-
+        {/* Left Pane: Target Workspace, Mode Toggle & Live File Tree */}
+        <aside className="hidden w-72 shrink-0 flex-col border-r border-[#242C37] bg-[#13171D] lg:flex">
+          <div className="space-y-3 border-b border-[#242C37] p-3.5">
+            {/* Mode Toggle */}
             <div>
-              <div className="mb-2 flex items-center justify-between text-xs font-medium text-[#8B949E]">
-                <span>Providers</span>
+              <p className="mb-1.5 text-[11px] font-medium text-[#8B949E]">Agent Mode</p>
+              <div className="grid grid-cols-2 rounded-md border border-[#242C37] bg-[#0D1014] p-0.5">
                 <button
                   type="button"
-                  onClick={() => setSettingsOpen(true)}
-                  className="text-[11px] text-[#E58A3C] hover:underline"
+                  disabled={running}
+                  onClick={() => setMode('plan')}
+                  className={`rounded py-1 text-xs font-medium transition ${
+                    mode === 'plan'
+                      ? 'bg-[#34D399]/15 text-[#34D399]'
+                      : 'text-[#8B949E] hover:text-[#E6EDF3]'
+                  }`}
                 >
-                  Configure
+                  Chat / Plan
+                </button>
+                <button
+                  type="button"
+                  disabled={running}
+                  onClick={() => setMode('build')}
+                  className={`rounded py-1 text-xs font-medium transition ${
+                    mode === 'build'
+                      ? 'bg-[#E58A3C] text-[#0D1014]'
+                      : 'text-[#8B949E] hover:text-[#E6EDF3]'
+                  }`}
+                >
+                  Build
                 </button>
               </div>
-              <div className="space-y-1.5">
-                {providers.map((p) => (
-                  <div
-                    key={p.id}
-                    className="flex items-center justify-between rounded border border-[#242C37] bg-[#0D1014] px-2.5 py-1.5 text-xs"
-                  >
-                    <span className="truncate text-[#C9D1D9]">{p.name}</span>
-                    <span
-                      className={`h-2 w-2 shrink-0 rounded-full ${
-                        p.configured ? 'bg-[#34D399]' : 'bg-[#333E4D]'
-                      }`}
-                      title={p.configured ? 'Configured' : 'Not configured'}
-                    />
-                  </div>
-                ))}
-              </div>
             </div>
+
+            {/* Target Workspace Selector */}
+            <form onSubmit={handleSetWorkspace}>
+              <p className="mb-1.5 text-[11px] font-medium text-[#8B949E]">Target Workspace</p>
+              <div className="flex gap-1.5">
+                <input
+                  type="text"
+                  value={workspaceInput}
+                  onChange={(e) => setWorkspaceInput(e.target.value)}
+                  placeholder="C:\path\to\project"
+                  className="min-w-0 flex-1 rounded border border-[#242C37] bg-[#0D1014] px-2 py-1 font-mono text-[11px] text-[#E6EDF3] focus:border-[#E58A3C] focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={savingWorkspace}
+                  className="rounded border border-[#242C37] bg-[#1A2028] px-2.5 py-1 text-[11px] font-medium text-[#E6EDF3] transition hover:border-[#E58A3C] disabled:opacity-50"
+                >
+                  Set
+                </button>
+              </div>
+              {workspaceError && (
+                <p className="mt-1 text-[11px] text-[#F87171]">{workspaceError}</p>
+              )}
+            </form>
+          </div>
+
+          {/* File Tree */}
+          <div className="flex items-center justify-between border-b border-[#242C37] px-3.5 py-2 text-xs font-medium text-[#8B949E]">
+            <span className="flex items-center gap-1.5">
+              <FolderTree className="h-3.5 w-3.5 text-[#E58A3C]" />
+              Files
+            </span>
+            <button
+              type="button"
+              onClick={() => void loadWorkspace()}
+              className="rounded p-1 text-[#8B949E] transition hover:bg-[#1A2028] hover:text-[#E6EDF3]"
+              title="Refresh file tree"
+            >
+              <RefreshCw className="h-3 w-3" />
+            </button>
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-2">
+            <FileTree
+              nodes={workspaceTree}
+              onSelectFile={(relPath) =>
+                setPrompt((prev) =>
+                  prev ? `${prev} \`${relPath}\`` : `Inspect \`${relPath}\` and explain it.`,
+                )
+              }
+            />
+          </div>
+
+          <div className="border-t border-[#242C37] px-3.5 py-2 font-mono text-[10px] text-[#56606D] truncate" title={workspaceRoot}>
+            root: {workspaceRoot || '...'}
           </div>
         </aside>
 
-        {/* Center Pane: Routed Completion Console */}
+        {/* Center Pane: Live SSE Agent Stream */}
         <main className="flex min-w-0 flex-1 flex-col bg-[#0D1014]">
-          {/* Console Toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#242C37] bg-[#13171D]/60 px-4 py-2.5">
-            <div className="flex items-center gap-1.5">
-              {(Object.keys(ROLE_META) as TaskRole[]).map((r) => {
-                const selected = role === r;
-                return (
-                  <button
-                    key={r}
-                    type="button"
-                    onClick={() => setRole(r)}
-                    title={ROLE_META[r].description}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                      selected
-                        ? 'bg-[#E58A3C] text-[#0D1014]'
-                        : 'border border-[#242C37] bg-[#1A2028] text-[#8B949E] hover:text-[#E6EDF3]'
-                    }`}
-                  >
-                    {ROLE_META[r].label}
-                  </button>
-                );
-              })}
-            </div>
-
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-[#C9D1D9]">
-              <input
-                type="checkbox"
-                checked={requireTools}
-                onChange={(e) => setRequireTools(e.target.checked)}
-                className="h-3.5 w-3.5 accent-[#E58A3C]"
-              />
-              <Wrench className="h-3.5 w-3.5 text-[#E58A3C]" />
-              Require tool calling
-            </label>
-          </div>
-
-          {/* Messages / Output Area */}
           <div className="flex-1 overflow-y-auto p-4 sm:p-6">
             {serverError && (
               <div className="mb-4 flex items-center gap-2 rounded-md border border-[#F87171]/40 bg-[#F87171]/10 px-3.5 py-2.5 text-xs text-[#F87171]">
@@ -247,21 +504,19 @@ export function App() {
               </div>
             )}
 
-            {entries.length === 0 ? (
-              <div className="mx-auto mt-12 max-w-xl rounded-lg border border-[#242C37] bg-[#13171D] p-6">
-                <div className="flex items-center gap-2.5">
-                  <Zap className="h-5 w-5 text-[#E58A3C]" />
-                  <h1 className="font-display text-lg font-semibold text-[#E6EDF3]">
-                    SmartModelRouter Ready
-                  </h1>
-                </div>
+            {streamItems.length === 0 ? (
+              <div className="mx-auto mt-10 max-w-xl rounded-lg border border-[#242C37] bg-[#13171D] p-6">
+                <h1 className="font-display text-lg font-semibold text-[#E6EDF3]">
+                  Mode-Gated Agent Workspace
+                </h1>
                 <p className="mt-2 text-sm leading-relaxed text-[#8B949E]">
-                  Add your free API keys in <strong className="text-[#E6EDF3]">Model Settings</strong>,
-                  pick a task role above (<code className="text-[#C9D1D9]">architect</code>,{' '}
-                  <code className="text-[#C9D1D9]">code</code>, or{' '}
-                  <code className="text-[#C9D1D9]">fast</code>), and send a test prompt below. On
-                  HTTP 429, 402, 503, or 401, Forge automatically places that model on cooldown and
-                  retries on the next provider.
+                  Start in <strong className="text-[#34D399]">Chat / Plan Mode</strong> to explore
+                  the workspace safely with read-only tools (<code className="text-[#C9D1D9]">list_dir</code>,{' '}
+                  <code className="text-[#C9D1D9]">read_file</code>,{' '}
+                  <code className="text-[#C9D1D9]">search_code</code>,{' '}
+                  <code className="text-[#C9D1D9]">save_plan</code>). When a plan is saved, click{' '}
+                  <strong className="text-[#E58A3C]">Approve &amp; Build</strong> to switch to Build
+                  Mode and execute it.
                 </p>
                 <div className="mt-4 flex flex-wrap gap-2">
                   <button
@@ -270,98 +525,146 @@ export function App() {
                     className="inline-flex items-center gap-1.5 rounded-md bg-[#E58A3C] px-3.5 py-1.5 text-xs font-medium text-[#0D1014] transition hover:bg-[#F09A4E]"
                   >
                     <KeyRound className="h-3.5 w-3.5" />
-                    Open Model Settings
+                    Model Settings
                   </button>
                   <button
                     type="button"
                     onClick={() =>
                       setPrompt(
-                        'Write a concise TypeScript function that debounces an async callback.',
+                        'List the files in this workspace, read README.md, and save a brief plan to add a hello-world TypeScript script.',
                       )
                     }
-                    className="inline-flex items-center gap-1.5 rounded-md border border-[#242C37] bg-[#1A2028] px-3.5 py-1.5 text-xs text-[#C9D1D9] transition hover:border-[#333E4D]"
+                    className="rounded-md border border-[#242C37] bg-[#1A2028] px-3.5 py-1.5 text-xs text-[#C9D1D9] transition hover:border-[#333E4D]"
                   >
-                    <Play className="h-3.5 w-3.5 text-[#E58A3C]" />
-                    Load sample prompt
+                    Load sample Plan prompt
                   </button>
                 </div>
               </div>
             ) : (
-              <div className="mx-auto max-w-3xl space-y-4">
-                {entries.map((entry) => (
-                  <div
-                    key={entry.id}
-                    className="rounded-lg border border-[#242C37] bg-[#13171D] p-4"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#242C37] pb-2.5">
-                      <div className="flex items-center gap-2 text-xs">
-                        <span className="rounded bg-[#E58A3C]/15 px-2 py-0.5 font-mono text-[11px] text-[#E58A3C]">
-                          {entry.role}
-                        </span>
-                        {entry.requireTools && (
-                          <span className="rounded bg-[#1A2028] px-2 py-0.5 text-[11px] text-[#C9D1D9]">
-                            tools=true
-                          </span>
-                        )}
-                        <span className="text-[#8B949E]">{entry.createdAt}</span>
-                      </div>
-
-                      {entry.result && (
-                        <span className="inline-flex items-center gap-1 font-mono text-[11px] text-[#34D399]">
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          {entry.result.providerId}:{entry.result.modelId}
-                        </span>
-                      )}
-                    </div>
-
-                    <p className="mt-3 text-xs font-medium text-[#8B949E]">Prompt</p>
-                    <p className="mt-1 text-sm text-[#E6EDF3]">{entry.prompt}</p>
-
-                    {entry.error ? (
-                      <div className="mt-3 rounded border border-[#F87171]/40 bg-[#F87171]/10 p-3 text-xs text-[#F87171]">
-                        {entry.error}
-                      </div>
-                    ) : entry.result ? (
-                      <>
-                        <p className="mt-4 text-xs font-medium text-[#8B949E]">Response</p>
-                        <pre className="mt-1 whitespace-pre-wrap rounded border border-[#242C37] bg-[#0D1014] p-3 font-mono text-xs leading-relaxed text-[#E6EDF3]">
-                          {entry.result.content ||
-                            (entry.result.toolCalls.length > 0
-                              ? JSON.stringify(entry.result.toolCalls, null, 2)
-                              : '(empty response)')}
-                        </pre>
-
-                        <div className="mt-3 flex flex-wrap items-center gap-3 text-[11px] text-[#8B949E]">
-                          {entry.result.usage && (
-                            <span className="font-mono">
-                              tokens: {entry.result.usage.totalTokens} (in{' '}
-                              {entry.result.usage.promptTokens} / out{' '}
-                              {entry.result.usage.completionTokens})
-                            </span>
-                          )}
-                          <span className="font-mono">
-                            trace:{' '}
-                            {entry.result.trace
-                              .map(
-                                (t) =>
-                                  `${t.providerId}:${t.modelId} [${t.status}${
-                                    t.statusCode ? ` ${t.statusCode}` : ''
-                                  } ${t.latencyMs}ms]`,
-                              )
-                              .join(' → ')}
-                          </span>
+              <div className="mx-auto max-w-3xl space-y-3">
+                {streamItems.map((item) => {
+                  if (item.kind === 'user') {
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded-lg border border-[#242C37] bg-[#1A2028] p-3.5"
+                      >
+                        <div className="mb-1 flex items-center justify-between text-[11px] text-[#8B949E]">
+                          <span className="font-mono text-[#E58A3C]">you · {item.mode}</span>
+                          <span>{item.timestamp}</span>
                         </div>
-                      </>
-                    ) : null}
+                        <p className="text-sm text-[#E6EDF3]">{item.content}</p>
+                      </div>
+                    );
+                  }
+
+                  if (item.kind === 'tool') {
+                    return (
+                      <ToolCallCard
+                        key={item.id}
+                        name={item.name}
+                        args={item.args}
+                        status={item.status}
+                        output={item.output}
+                      />
+                    );
+                  }
+
+                  if (item.kind === 'diff') {
+                    return (
+                      <div
+                        key={item.id}
+                        className="overflow-hidden rounded-md border border-[#242C37] bg-[#13171D]"
+                      >
+                        <div className="border-b border-[#242C37] px-3 py-1.5 font-mono text-[11px] text-[#E58A3C]">
+                          diff applied · {item.path}
+                        </div>
+                        <pre className="max-h-60 overflow-auto p-3 font-mono text-[11px] leading-relaxed">
+                          {item.preview.split('\n').map((line, i) => (
+                            <div
+                              key={i}
+                              className={
+                                line.startsWith('+')
+                                  ? 'text-[#34D399]'
+                                  : line.startsWith('-')
+                                    ? 'text-[#F87171]'
+                                    : 'text-[#8B949E]'
+                              }
+                            >
+                              {line}
+                            </div>
+                          ))}
+                        </pre>
+                      </div>
+                    );
+                  }
+
+                  if (item.kind === 'plan') {
+                    return (
+                      <PlanApprovalCard
+                        key={item.id}
+                        plan={item.plan}
+                        disabled={running}
+                        onApproveAndBuild={handleApproveAndBuild}
+                      />
+                    );
+                  }
+
+                  if (item.kind === 'failover') {
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded border border-[#FBBF24]/40 bg-[#FBBF24]/10 px-3 py-2 font-mono text-[11px] text-[#FBBF24]"
+                      >
+                        {item.message}
+                      </div>
+                    );
+                  }
+
+                  if (item.kind === 'error') {
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded border border-[#F87171]/40 bg-[#F87171]/10 px-3.5 py-2.5 text-xs text-[#F87171]"
+                      >
+                        {item.error}
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div
+                      key={item.id}
+                      className="rounded-lg border border-[#242C37] bg-[#13171D] p-4"
+                    >
+                      <div className="mb-2 flex items-center justify-between text-[11px] text-[#8B949E]">
+                        <span className="inline-flex items-center gap-1 font-mono text-[#34D399]">
+                          <CheckCircle2 className="h-3 w-3" />
+                          {item.providerId}:{item.modelId}
+                        </span>
+                      </div>
+                      <div className="whitespace-pre-wrap text-sm leading-relaxed text-[#E6EDF3]">
+                        {item.content}
+                      </div>
+                    </div>
+                  );
+                })}
+
+                {thinkingLabel && (
+                  <div className="flex items-center gap-2 px-1 py-1 text-xs text-[#8B949E]">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E58A3C]" />
+                    <span className="font-mono">{thinkingLabel}</span>
                   </div>
-                ))}
+                )}
+
+                <div ref={streamEndRef} />
               </div>
             )}
           </div>
 
-          {/* Prompt Composer */}
+          {/* Composer */}
           <form
-            onSubmit={handleRunTest}
+            onSubmit={handleSubmit}
             className="border-t border-[#242C37] bg-[#13171D] p-3 sm:px-4"
           >
             <div className="mx-auto flex max-w-3xl items-end gap-2">
@@ -372,101 +675,183 @@ export function App() {
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
-                    void handleRunTest(e);
+                    handleSubmit(e);
                   }
                 }}
-                placeholder={`Send a routed test prompt as "${role}" (Enter to send, Shift+Enter for newline)...`}
+                placeholder={
+                  mode === 'plan'
+                    ? 'Ask Forge to inspect the codebase or design a plan (read-only)...'
+                    : 'Instruct Forge to build, edit files, or run commands...'
+                }
                 className="flex-1 resize-none rounded-md border border-[#242C37] bg-[#0D1014] px-3 py-2 text-sm text-[#E6EDF3] placeholder:text-[#56606D] focus:border-[#E58A3C] focus:outline-none"
               />
-              <button
-                type="submit"
-                disabled={running || !prompt.trim()}
-                className="inline-flex h-10 items-center gap-1.5 rounded-md bg-[#E58A3C] px-4 text-xs font-medium text-[#0D1014] transition hover:bg-[#F09A4E] disabled:opacity-50"
-              >
-                {running ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
+
+              {running ? (
+                <button
+                  type="button"
+                  onClick={() => abortRef.current?.abort()}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-md border border-[#F87171]/50 bg-[#F87171]/15 px-4 text-xs font-medium text-[#F87171] transition hover:bg-[#F87171]/25"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  Stop
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!prompt.trim()}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-md bg-[#E58A3C] px-4 text-xs font-medium text-[#0D1014] transition hover:bg-[#F09A4E] disabled:opacity-50"
+                >
                   <Send className="h-4 w-4" />
-                )}
-                Route
-              </button>
+                  {mode === 'plan' ? 'Plan' : 'Build'}
+                </button>
+              )}
             </div>
           </form>
         </main>
 
-        {/* Right Pane: Live Router & Candidate Inspector */}
-        <aside className="hidden w-76 shrink-0 flex-col border-l border-[#242C37] bg-[#13171D] xl:flex">
-          <div className="flex items-center gap-2 border-b border-[#242C37] px-3.5 py-2.5 text-xs font-medium text-[#8B949E]">
-            <Activity className="h-3.5 w-3.5 text-[#E58A3C]" />
-            Router Inspector
+        {/* Right Pane: PLAN.md | Terminal Output | Router Telemetry */}
+        <aside className="hidden w-84 shrink-0 flex-col border-l border-[#242C37] bg-[#13171D] xl:flex">
+          <div className="grid grid-cols-3 border-b border-[#242C37] text-xs font-medium">
+            <button
+              type="button"
+              onClick={() => setRightTab('plan')}
+              className={`flex items-center justify-center gap-1.5 border-b-2 py-2.5 transition ${
+                rightTab === 'plan'
+                  ? 'border-[#E58A3C] text-[#E6EDF3]'
+                  : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
+              }`}
+            >
+              <FileText className="h-3.5 w-3.5" />
+              PLAN.md
+            </button>
+            <button
+              type="button"
+              onClick={() => setRightTab('terminal')}
+              className={`flex items-center justify-center gap-1.5 border-b-2 py-2.5 transition ${
+                rightTab === 'terminal'
+                  ? 'border-[#E58A3C] text-[#E6EDF3]'
+                  : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
+              }`}
+            >
+              <Terminal className="h-3.5 w-3.5" />
+              Terminal
+            </button>
+            <button
+              type="button"
+              onClick={() => setRightTab('telemetry')}
+              className={`flex items-center justify-center gap-1.5 border-b-2 py-2.5 transition ${
+                rightTab === 'telemetry'
+                  ? 'border-[#E58A3C] text-[#E6EDF3]'
+                  : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
+              }`}
+            >
+              <Activity className="h-3.5 w-3.5" />
+              Router
+            </button>
           </div>
 
-          <div className="flex-1 space-y-4 overflow-y-auto p-3.5">
-            <div className="rounded-md border border-[#242C37] bg-[#0D1014] p-3">
-              <div className="flex items-center justify-between text-xs">
-                <span className="text-[#8B949E]">Selected Role</span>
-                <span className="font-mono font-medium text-[#E58A3C]">{role}</span>
-              </div>
-              <div className="mt-1.5 flex items-center justify-between text-xs">
-                <span className="text-[#8B949E]">Tool Calling</span>
-                <span className="font-mono text-[#C9D1D9]">
-                  {requireTools ? 'required' : 'optional'}
-                </span>
-              </div>
-              <div className="mt-1.5 flex items-center justify-between text-xs">
-                <span className="text-[#8B949E]">Eligible Candidates</span>
-                <span className="font-mono text-[#34D399]">{roleCandidates.length}</span>
-              </div>
-            </div>
+          <div className="flex-1 overflow-y-auto p-3.5">
+            {rightTab === 'plan' && (
+              activePlan ? (
+                <div className="space-y-3">
+                  <pre className="whitespace-pre-wrap rounded-md border border-[#242C37] bg-[#0D1014] p-3 font-mono text-[11px] leading-relaxed text-[#C9D1D9]">
+                    {activePlan.markdown}
+                  </pre>
+                  {mode === 'plan' && (
+                    <button
+                      type="button"
+                      disabled={running}
+                      onClick={() => handleApproveAndBuild(activePlan)}
+                      className="w-full rounded-md bg-[#E58A3C] py-2 text-xs font-semibold text-[#0D1014] transition hover:bg-[#F09A4E] disabled:opacity-50"
+                    >
+                      Approve &amp; Build
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <p className="text-xs text-[#8B949E]">
+                  No plan saved yet. Ask Forge in Plan Mode to create a plan and it will appear
+                  here (<code className="text-[#C9D1D9]">.forge/PLAN.md</code>).
+                </p>
+              )
+            )}
 
-            <div>
-              <p className="mb-2 flex items-center gap-1.5 text-xs font-medium text-[#8B949E]">
-                <Cpu className="h-3.5 w-3.5" />
-                Failover Order ({role})
-              </p>
-
-              {loadingProviders ? (
-                <p className="text-xs text-[#8B949E]">Loading router state...</p>
-              ) : roleCandidates.length === 0 ? (
-                <p className="rounded border border-[#242C37] bg-[#0D1014] p-3 text-xs text-[#8B949E]">
-                  No eligible models for this filter. Configure a provider in Model Settings.
+            {rightTab === 'terminal' && (
+              terminalLogs.length === 0 ? (
+                <p className="text-xs text-[#8B949E]">
+                  No commands executed yet. Commands run in Build Mode via{' '}
+                  <code className="text-[#C9D1D9]">run_command</code> appear here.
                 </p>
               ) : (
-                <div className="space-y-1.5">
-                  {roleCandidates.map((m, idx) => (
+                <div className="space-y-3">
+                  {terminalLogs.map((log) => (
                     <div
-                      key={`${m.providerId}:${m.id}`}
-                      className="rounded border border-[#242C37] bg-[#0D1014] px-2.5 py-2"
+                      key={log.id}
+                      className="rounded-md border border-[#242C37] bg-[#0D1014] p-3"
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-medium text-[#E6EDF3]">
-                          {idx + 1}. {m.displayName}
+                      <div className="flex items-center justify-between gap-2 border-b border-[#242C37] pb-1.5">
+                        <code className="truncate font-mono text-[11px] text-[#E6EDF3]">
+                          $ {log.command}
+                        </code>
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                            log.timedOut || log.exitCode !== 0
+                              ? 'bg-[#F87171]/15 text-[#F87171]'
+                              : 'bg-[#34D399]/15 text-[#34D399]'
+                          }`}
+                        >
+                          {log.timedOut ? 'TIMEOUT' : `exit ${log.exitCode}`}
                         </span>
-                        {m.supportsTools && (
-                          <span title="Supports tools">
-                            <Wrench className="h-3 w-3 text-[#E58A3C]" />
-                          </span>
-                        )}
                       </div>
-                      <p className="mt-0.5 truncate font-mono text-[10px] text-[#8B949E]">
-                        {m.providerId}:{m.id}
-                      </p>
+                      {log.stdout && (
+                        <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-[#C9D1D9]">
+                          {log.stdout}
+                        </pre>
+                      )}
+                      {log.stderr && (
+                        <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-[#F87171]">
+                          {log.stderr}
+                        </pre>
+                      )}
                     </div>
                   ))}
                 </div>
-              )}
-            </div>
+              )
+            )}
 
-            <div className="rounded-md border border-[#242C37] bg-[#0D1014] p-3">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-[#8B949E]">
-                <Terminal className="h-3.5 w-3.5" />
-                Phase 2 &amp; 3 Preview
-              </div>
-              <p className="mt-1.5 text-[11px] leading-relaxed text-[#8B949E]">
-                Diff inspector, mode-gated tool registry, and <code className="text-[#C9D1D9]">SKILL.md</code>{' '}
-                loader will mount here in Phases 2 &amp; 3.
-              </p>
-            </div>
+            {rightTab === 'telemetry' && (
+              telemetryLogs.length === 0 ? (
+                <p className="text-xs text-[#8B949E]">
+                  Router telemetry will appear here as steps execute through{' '}
+                  <code className="text-[#C9D1D9]">SmartModelRouter</code>.
+                </p>
+              ) : (
+                <div className="space-y-2.5">
+                  {telemetryLogs.map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="rounded-md border border-[#242C37] bg-[#0D1014] p-2.5 text-xs"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono text-[11px] text-[#E58A3C]">
+                          Step {entry.step}
+                        </span>
+                        <span className="text-[10px] text-[#56606D]">{entry.timestamp}</span>
+                      </div>
+                      <p className="mt-1 truncate font-mono text-[11px] text-[#34D399]">
+                        {entry.providerId}:{entry.modelId}
+                      </p>
+                      {entry.usage && (
+                        <p className="mt-1 font-mono text-[10px] text-[#8B949E]">
+                          tokens: {entry.usage.totalTokens} (in {entry.usage.promptTokens} / out{' '}
+                          {entry.usage.completionTokens})
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )
+            )}
           </div>
         </aside>
       </div>

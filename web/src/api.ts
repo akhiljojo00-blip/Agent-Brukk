@@ -1,4 +1,10 @@
-import type { ProviderId, ProvidersResponse, TaskRole, TestChatResponse } from './types';
+import type {
+  AgentEvent,
+  AgentMode,
+  ProviderId,
+  ProvidersResponse,
+  WorkspaceResponse,
+} from './types';
 
 async function parseJson<T>(res: Response): Promise<T> {
   const data = await res.json();
@@ -41,15 +47,67 @@ export async function deleteProviderKey(providerId: ProviderId): Promise<void> {
   await parseJson(res);
 }
 
-export async function runTestCompletion(payload: {
-  prompt: string;
-  role: TaskRole;
-  requireTools: boolean;
-}): Promise<TestChatResponse> {
-  const res = await fetch('/api/chat/test', {
+export async function fetchWorkspace(): Promise<WorkspaceResponse> {
+  const res = await fetch('/api/workspace');
+  return parseJson<WorkspaceResponse>(res);
+}
+
+export async function setWorkspacePath(path: string): Promise<WorkspaceResponse> {
+  const res = await fetch('/api/workspace', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  });
+  return parseJson<WorkspaceResponse>(res);
+}
+
+export async function streamAgentRun(
+  payload: {
+    prompt: string;
+    mode: AgentMode;
+    maxSteps?: number;
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+  },
+  onEvent: (event: AgentEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const res = await fetch('/api/agent/run', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+    signal,
   });
-  return parseJson<TestChatResponse>(res);
+
+  if (!res.ok || !res.body) {
+    const text = await res.text();
+    throw new Error(text || `Agent request failed (${res.status})`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const chunks = buffer.split('\n\n');
+    buffer = chunks.pop() ?? '';
+
+    for (const chunk of chunks) {
+      const lines = chunk.split('\n');
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        const raw = line.slice(6).trim();
+        if (!raw) continue;
+        try {
+          const parsed = JSON.parse(raw) as AgentEvent;
+          onEvent(parsed);
+        } catch {
+          // Ignore malformed chunk
+        }
+      }
+    }
+  }
 }
