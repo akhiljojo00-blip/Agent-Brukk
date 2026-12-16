@@ -172,6 +172,12 @@ export function App() {
       setWorkspaceInput(ws.root);
       setWorkspaceTree(ws.tree);
       setActivePlan(ws.plan);
+      setStreamItems([]);
+      setTerminalLogs([]);
+      setTelemetryLogs([]);
+      setActiveSkillNames([]);
+      setSelectedTraceId(null);
+      setSelectedSpans([]);
       await loadSkills();
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Invalid workspace path');
@@ -213,9 +219,15 @@ export function App() {
         },
       ]);
 
+      const toolCallKeyMap = new Map<string, string>();
       try {
         await streamAgentRun(
-          { prompt: trimmed, mode: targetMode, maxSteps: 15, history },
+          {
+            prompt: trimmed,
+            mode: targetMode,
+            maxSteps: targetMode === 'build' ? 25 : 15,
+            history,
+          },
           (event) => {
             switch (event.type) {
               case 'thinking':
@@ -259,11 +271,13 @@ export function App() {
                 ]);
                 break;
 
-              case 'tool_call':
+              case 'tool_call': {
+                const localId = crypto.randomUUID();
+                if (event.id) toolCallKeyMap.set(event.id, localId);
                 setStreamItems((prev) => [
                   ...prev,
                   {
-                    id: event.id,
+                    id: localId,
                     kind: 'tool',
                     name: event.name,
                     args: event.args,
@@ -271,11 +285,13 @@ export function App() {
                   },
                 ]);
                 break;
+              }
 
-              case 'tool_result':
+              case 'tool_result': {
+                const targetId = (event.id && toolCallKeyMap.get(event.id)) || event.id;
                 setStreamItems((prev) =>
                   prev.map((item) =>
-                    item.kind === 'tool' && item.id === event.id
+                    item.kind === 'tool' && item.id === targetId
                       ? {
                           ...item,
                           status: event.ok ? 'ok' : 'error',
@@ -285,6 +301,7 @@ export function App() {
                   ),
                 );
                 break;
+              }
 
               case 'plan_ready':
                 setActivePlan(event.plan);
@@ -320,6 +337,18 @@ export function App() {
                     kind: 'diff',
                     path: event.path,
                     preview: event.preview,
+                  },
+                ]);
+                void loadWorkspace();
+                break;
+
+              case 'file_deleted':
+                setStreamItems((prev) => [
+                  ...prev,
+                  {
+                    id: crypto.randomUUID(),
+                    kind: 'failover',
+                    message: `Deleted file: ${event.path}`,
                   },
                 ]);
                 void loadWorkspace();

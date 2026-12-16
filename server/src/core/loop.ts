@@ -1,5 +1,6 @@
+import fs from 'node:fs';
 import type OpenAI from 'openai';
-import { getWorkspaceRoot } from '../guardrails/workspace.js';
+import { getWorkspaceRoot, resolveSafePath } from '../guardrails/workspace.js';
 import { type FailoverAttempt, smartRouter } from '../router.js';
 import type { ProviderId, TaskRole } from '../providers.js';
 import { type SavedPlan, getActivePlan } from '../tools/planStore.js';
@@ -57,6 +58,7 @@ export type AgentEvent =
     }
   | { type: 'plan_ready'; plan: SavedPlan }
   | { type: 'diff_applied'; path: string; preview: string }
+  | { type: 'file_deleted'; path: string }
   | {
       type: 'terminal_output';
       command: string;
@@ -94,11 +96,78 @@ export interface RunAgentLoopInput {
   signal?: AbortSignal;
 }
 
+function loadProjectContextSummary(): string[] {
+  const sections: string[] = [];
+
+  try {
+    const { absolutePath } = resolveSafePath('AGENTS.md');
+    if (fs.existsSync(absolutePath) && fs.lstatSync(absolutePath).isFile()) {
+      const content = fs.readFileSync(absolutePath, 'utf8').trim();
+      if (content) {
+        const capped =
+          content.length > 2000 ? `${content.slice(0, 2000)}\n... [truncated]` : content;
+        sections.push('', 'Workspace AGENTS.md:', capped);
+      }
+    }
+  } catch {
+    // Ignore missing or ignored AGENTS.md
+  }
+
+  try {
+    const { absolutePath } = resolveSafePath('package.json');
+    if (fs.existsSync(absolutePath) && fs.lstatSync(absolutePath).isFile()) {
+      const pkg = JSON.parse(fs.readFileSync(absolutePath, 'utf8')) as {
+        name?: string;
+        scripts?: Record<string, string>;
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      const summary = {
+        name: pkg.name,
+        scripts: pkg.scripts ?? {},
+        dependencies: Object.keys(pkg.dependencies ?? {}),
+        devDependencies: Object.keys(pkg.devDependencies ?? {}),
+      };
+      sections.push('', 'Workspace package.json summary:', JSON.stringify(summary));
+    }
+  } catch {
+    // Ignore missing or invalid package.json
+  }
+
+  return sections;
+}
+
+function compactMessages(
+  messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[],
+): OpenAI.Chat.Completions.ChatCompletionMessageParam[] {
+  // Find indices of assistant tool-call turns; keep tool outputs from the latest 3 turns in full
+  const toolTurnIndices: number[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m.role === 'assistant' && 'tool_calls' in m && m.tool_calls && m.tool_calls.length > 0) {
+      toolTurnIndices.push(i);
+    }
+  }
+  const cutoffIdx =
+    toolTurnIndices.length > 3 ? toolTurnIndices[toolTurnIndices.length - 3] : 0;
+
+  return messages.map((m, idx) => {
+    if (idx < cutoffIdx && m.role === 'tool' && typeof m.content === 'string' && m.content.length > 240) {
+      return {
+        ...m,
+        content: `[compacted earlier tool output] ${m.content.slice(0, 180)}...`,
+      };
+    }
+    return m;
+  });
+}
+
 function buildSystemPrompt(mode: AgentMode, skills: SkillSummary[]): string {
   const root = getWorkspaceRoot();
   const base = [
     `You are Forge Agent, a local-first AI coding assistant operating on workspace: ${root}`,
     'Never fabricate file contents or command results. Always inspect relevant files before proposing or making edits.',
+    ...loadProjectContextSummary(),
   ];
 
   if (skills.length > 0) {
@@ -144,7 +213,10 @@ export async function runAgentLoop(
   input: RunAgentLoopInput,
   emit: (event: AgentEvent) => void,
 ): Promise<{ runId: string; stepsUsed: number; finalStatus: 'completed' | 'max_steps' | 'aborted' | 'error' }> {
-  const maxSteps = Math.min(Math.max(input.maxSteps ?? 15, 1), 30);
+  const maxSteps = Math.min(
+    Math.max(input.maxSteps ?? (input.mode === 'build' ? 25 : 15), 1),
+    30,
+  );
   const role: TaskRole = input.mode === 'plan' ? 'architect' : 'code';
   const tools = getOpenAIToolsForMode(input.mode);
   const availableSkills = discoverSkills();
@@ -194,6 +266,8 @@ export async function runAgentLoop(
   ];
 
   let stepsUsed = 0;
+  let hasUnverifiedEdits = false;
+  let verificationNudged = false;
 
   try {
     for (let step = 1; step <= maxSteps; step++) {
@@ -209,7 +283,7 @@ export async function runAgentLoop(
       const completion = await smartRouter.routeCompletion({
         role,
         requireTools: true,
-        messages,
+        messages: compactMessages(messages),
         tools,
         temperature: input.mode === 'plan' ? 0.2 : 0.1,
         maxTokens: 4096,
@@ -259,6 +333,25 @@ export async function runAgentLoop(
       });
 
       if (completion.toolCalls.length === 0) {
+        if (
+          input.mode === 'build' &&
+          hasUnverifiedEdits &&
+          !verificationNudged &&
+          step < maxSteps
+        ) {
+          verificationNudged = true;
+          messages.push({
+            role: 'assistant',
+            content: completion.content || '',
+          });
+          messages.push({
+            role: 'user',
+            content:
+              'You modified files in Build Mode without running a verification command afterwards. Run the appropriate check (typecheck, build, or test) via run_command, or if this project has no check/build step, confirm and summarize.',
+          });
+          continue;
+        }
+
         emit({
           type: 'message',
           content: completion.content,
@@ -334,9 +427,17 @@ export async function runAgentLoop(
           });
         }
         if (result.diff) {
+          hasUnverifiedEdits = true;
+          verificationNudged = false;
           emit({ type: 'diff_applied', path: result.diff.path, preview: result.diff.preview });
         }
+        if (result.deletedPath) {
+          hasUnverifiedEdits = true;
+          verificationNudged = false;
+          emit({ type: 'file_deleted', path: result.deletedPath });
+        }
         if (result.terminal) {
+          hasUnverifiedEdits = false;
           emit({ type: 'terminal_output', ...result.terminal });
         }
 

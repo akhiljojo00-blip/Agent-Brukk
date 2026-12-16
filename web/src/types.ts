@@ -102,6 +102,7 @@ export type AgentEvent =
   | { type: 'tool_result'; step: number; id: string; name: string; ok: boolean; output: string }
   | { type: 'plan_ready'; plan: SavedPlan }
   | { type: 'diff_applied'; path: string; preview: string }
+  | { type: 'file_deleted'; path: string }
   | {
       type: 'terminal_output';
       command: string;

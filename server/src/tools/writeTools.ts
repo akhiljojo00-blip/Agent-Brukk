@@ -16,9 +16,14 @@ export const CreateFileSchema = z.object({
   overwrite: z.boolean().default(true),
 });
 
+export const DeleteFileSchema = z.object({
+  path: z.string().min(1, 'path is required'),
+});
+
 export const RunCommandSchema = z.object({
   command: z.string().min(1, 'command is required').max(1000),
   cwd: z.string().optional(),
+  timeoutMs: z.number().int().min(1000).max(120_000).optional(),
 });
 
 function buildDiffPreview(relativePath: string, search: string, replace: string): string {
@@ -33,36 +38,102 @@ function buildDiffPreview(relativePath: string, search: string, replace: string)
   return `--- a/${relativePath}\n+++ b/${relativePath}\n${removed}\n${added}`;
 }
 
+function findClosestContext(fileLines: string[], searchLines: string[]): string {
+  const anchor =
+    searchLines.map((l) => l.trim()).find((l) => l.length >= 4) ??
+    searchLines[0]?.trim() ??
+    '';
+  if (!anchor) return '';
+
+  const anchorLower = anchor.toLowerCase();
+  const matchIdx = fileLines.findIndex((l) => l.toLowerCase().includes(anchorLower));
+  if (matchIdx === -1) {
+    const preview = fileLines
+      .slice(0, 12)
+      .map((l, i) => `${i + 1}: ${l}`)
+      .join('\n');
+    return `\nFirst lines of file:\n${preview}`;
+  }
+
+  const from = Math.max(0, matchIdx - 3);
+  const to = Math.min(fileLines.length, matchIdx + 6);
+  const snippet = fileLines
+    .slice(from, to)
+    .map((l, i) => `${from + i + 1}: ${l}`)
+    .join('\n');
+  return `\nClosest lines around line ${matchIdx + 1}:\n${snippet}`;
+}
+
 export function executeApplyDiff(args: z.infer<typeof ApplyDiffSchema>) {
   const { absolutePath, relativePath } = resolveSafePath(args.path);
   if (!fs.existsSync(absolutePath)) {
     throw new Error(`File not found: ${relativePath}`);
   }
   const content = fs.readFileSync(absolutePath, 'utf8');
+  const useCrlf = content.includes('\r\n');
   const normalizedContent = content.replace(/\r\n/g, '\n');
   const normalizedSearch = args.search.replace(/\r\n/g, '\n');
   const normalizedReplace = args.replace.replace(/\r\n/g, '\n');
 
+  let updated: string | null = null;
+  let actualRemoved = normalizedSearch;
+
   const firstIdx = normalizedContent.indexOf(normalizedSearch);
-  if (firstIdx === -1) {
-    throw new Error(
-      `Search block not found in ${relativePath}. Read the file first and provide an exact match.`,
-    );
-  }
-  const secondIdx = normalizedContent.indexOf(normalizedSearch, firstIdx + 1);
-  if (secondIdx !== -1) {
-    throw new Error(
-      `Search block matched multiple locations in ${relativePath}. Include more surrounding context.`,
-    );
+  if (firstIdx !== -1) {
+    const secondIdx = normalizedContent.indexOf(normalizedSearch, firstIdx + 1);
+    if (secondIdx !== -1) {
+      throw new Error(
+        `Search block matched multiple locations in ${relativePath}. Include more surrounding context.`,
+      );
+    }
+    updated =
+      normalizedContent.slice(0, firstIdx) +
+      normalizedReplace +
+      normalizedContent.slice(firstIdx + normalizedSearch.length);
+  } else {
+    // Fallback: line-by-line trimmed whitespace matching
+    const fileLines = normalizedContent.split('\n');
+    const searchLines = normalizedSearch.split('\n');
+    const matchStarts: number[] = [];
+
+    if (searchLines.length > 0 && searchLines.length <= fileLines.length) {
+      for (let i = 0; i <= fileLines.length - searchLines.length; i++) {
+        let allMatch = true;
+        for (let j = 0; j < searchLines.length; j++) {
+          if (fileLines[i + j].trim() !== searchLines[j].trim()) {
+            allMatch = false;
+            break;
+          }
+        }
+        if (allMatch) matchStarts.push(i);
+      }
+    }
+
+    if (matchStarts.length === 1) {
+      const start = matchStarts[0];
+      actualRemoved = fileLines.slice(start, start + searchLines.length).join('\n');
+      const replaceLines = normalizedReplace.split('\n');
+      const nextLines = [
+        ...fileLines.slice(0, start),
+        ...replaceLines,
+        ...fileLines.slice(start + searchLines.length),
+      ];
+      updated = nextLines.join('\n');
+    } else if (matchStarts.length > 1) {
+      throw new Error(
+        `Search block matched ${matchStarts.length} locations (whitespace-normalized) in ${relativePath}. Include more surrounding context.`,
+      );
+    } else {
+      const contextHint = findClosestContext(fileLines, searchLines);
+      throw new Error(
+        `Search block not found in ${relativePath}.${contextHint}`,
+      );
+    }
   }
 
-  const updated =
-    normalizedContent.slice(0, firstIdx) +
-    normalizedReplace +
-    normalizedContent.slice(firstIdx + normalizedSearch.length);
-
-  fs.writeFileSync(absolutePath, updated, 'utf8');
-  const diffPreview = buildDiffPreview(relativePath, normalizedSearch, normalizedReplace);
+  const finalText = useCrlf ? updated.replace(/\n/g, '\r\n') : updated;
+  fs.writeFileSync(absolutePath, finalText, 'utf8');
+  const diffPreview = buildDiffPreview(relativePath, actualRemoved, normalizedReplace);
 
   return {
     relativePath,
@@ -95,6 +166,22 @@ export function executeCreateFile(args: z.infer<typeof CreateFileSchema>) {
     relativePath,
     diffPreview,
     output: `${existed ? 'Updated' : 'Created'} ${relativePath} (${args.content.length} chars).`,
+  };
+}
+
+export function executeDeleteFile(args: z.infer<typeof DeleteFileSchema>) {
+  const { absolutePath, relativePath } = resolveSafePath(args.path);
+  if (!fs.existsSync(absolutePath)) {
+    throw new Error(`File not found: ${relativePath}`);
+  }
+  const lstat = fs.lstatSync(absolutePath);
+  if (lstat.isSymbolicLink() || !lstat.isFile()) {
+    throw new Error(`Cannot delete "${relativePath}": target is not a regular file.`);
+  }
+  fs.unlinkSync(absolutePath);
+  return {
+    relativePath,
+    output: `Deleted ${relativePath}.`,
   };
 }
 
@@ -147,7 +234,7 @@ export async function executeRunCommand(
     throw new Error(`Working directory does not exist: ${cwdPath}`);
   }
 
-  const TIMEOUT_MS = 30_000;
+  const TIMEOUT_MS = args.timeoutMs ?? 30_000;
   const MAX_OUTPUT = 16_000;
 
   return new Promise((resolve) => {
@@ -210,7 +297,7 @@ export async function executeRunCommand(
       const errNote = stderrTruncated ? '\n... [stderr truncated at 16KB]' : '';
       const summary = [
         `Command: ${args.command}`,
-        `Exit code: ${timedOut ? 'TIMEOUT (30s)' : String(exitCode)}`,
+        `Exit code: ${timedOut ? `TIMEOUT (${Math.round(TIMEOUT_MS / 1000)}s)` : String(exitCode)}`,
         stdout ? `STDOUT:\n${stdout}${outNote}` : '',
         stderr ? `STDERR:\n${stderr}${errNote}` : '',
       ]

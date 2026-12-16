@@ -56,7 +56,7 @@ const WorkspaceSchema = z.object({
 const AgentRunSchema = z.object({
   prompt: z.string().trim().min(1, 'Prompt is required').max(32000),
   mode: z.enum(['plan', 'build']).default('plan'),
-  maxSteps: z.number().int().min(1).max(30).default(15),
+  maxSteps: z.number().int().min(1).max(30).optional(),
   history: z
     .array(
       z.object({

@@ -77,13 +77,25 @@ export function executeReadFile(args: z.infer<typeof ReadFileSchema>): string {
   }
 
   const slice = allLines.slice(start - 1, end);
-  const formatted = slice.map((line, idx) => `${start + idx}: ${line}`).join('\n');
-  const truncatedNote =
-    end < allLines.length && args.endLine === undefined
+  const MAX_READ_CHARS = 12_000;
+  let formatted = slice.map((line, idx) => `${start + idx}: ${line}`).join('\n');
+  let charTruncatedNote = '';
+
+  if (formatted.length > MAX_READ_CHARS) {
+    formatted = formatted.slice(0, MAX_READ_CHARS);
+    const lastNewline = formatted.lastIndexOf('\n');
+    if (lastNewline > 0) {
+      formatted = formatted.slice(0, lastNewline);
+    }
+    charTruncatedNote = `\n... (output capped at ${MAX_READ_CHARS} chars; pass smaller startLine/endLine range to read more)`;
+  }
+
+  const lineTruncatedNote =
+    !charTruncatedNote && end < allLines.length && args.endLine === undefined
       ? `\n... (truncated at line ${end} of ${allLines.length}; pass startLine/endLine to read more)`
       : '';
 
-  return `${relativePath} (lines ${start}-${end} of ${allLines.length}):\n${formatted}${truncatedNote}`;
+  return `${relativePath} (lines ${start}-${end} of ${allLines.length}):\n${formatted}${charTruncatedNote}${lineTruncatedNote}`;
 }
 
 export function executeSearchCode(args: z.infer<typeof SearchCodeSchema>): string {

@@ -15,9 +15,11 @@ import {
 import {
   ApplyDiffSchema,
   CreateFileSchema,
+  DeleteFileSchema,
   RunCommandSchema,
   executeApplyDiff,
   executeCreateFile,
+  executeDeleteFile,
   executeRunCommand,
 } from './writeTools.js';
 
@@ -36,6 +38,7 @@ const BUILD_MODE_TOOLS = new Set([
   'search_code',
   'apply_diff',
   'create_file',
+  'delete_file',
   'run_command',
   'load_skill',
 ]);
@@ -157,16 +160,34 @@ const ALL_TOOL_SCHEMAS: Record<string, OpenAI.Chat.Completions.ChatCompletionToo
       },
     },
   },
+  delete_file: {
+    type: 'function',
+    function: {
+      name: 'delete_file',
+      description: 'Delete a regular file from the workspace (cannot delete directories).',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative file path to delete.' },
+        },
+        required: ['path'],
+      },
+    },
+  },
   run_command: {
     type: 'function',
     function: {
       name: 'run_command',
-      description: 'Execute a shell command inside the workspace (30s timeout).',
+      description: 'Execute a shell command inside the workspace (default 30s timeout, max 120s).',
       parameters: {
         type: 'object',
         properties: {
           command: { type: 'string', description: 'Shell command to execute.' },
           cwd: { type: 'string', description: 'Optional relative working directory.' },
+          timeoutMs: {
+            type: 'integer',
+            description: 'Optional timeout in milliseconds (1000 to 120000, default 30000).',
+          },
         },
         required: ['command'],
       },
@@ -205,6 +226,7 @@ export interface ToolExecutionResult {
   plan?: SavedPlan;
   skill?: LoadedSkill;
   diff?: { path: string; preview: string };
+  deletedPath?: string;
   terminal?: {
     command: string;
     stdout: string;
@@ -263,6 +285,15 @@ export async function executeModeGatedTool(
           ok: true,
           output: res.output,
           diff: { path: res.relativePath, preview: res.diffPreview },
+        };
+      }
+      case 'delete_file': {
+        const parsed = DeleteFileSchema.parse(rawArgs);
+        const res = executeDeleteFile(parsed);
+        return {
+          ok: true,
+          output: res.output,
+          deletedPath: res.relativePath,
         };
       }
       case 'run_command': {

@@ -107,27 +107,39 @@ export async function streamAgentRun(
   const decoder = new TextDecoder();
   let buffer = '';
 
+  const processChunkBlock = (block: string) => {
+    const lines = block.split(/\r?\n/);
+    for (const line of lines) {
+      if (!line.startsWith('data: ')) continue;
+      const raw = line.slice(6).trim();
+      if (!raw) continue;
+      try {
+        const parsed = JSON.parse(raw) as AgentEvent;
+        onEvent(parsed);
+      } catch {
+        // Ignore malformed chunk
+      }
+    }
+  };
+
   while (true) {
     const { done, value } = await reader.read();
-    if (done) break;
+    if (done) {
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const chunk of buffer.split(/\r?\n\r?\n/)) {
+          if (chunk.trim()) processChunkBlock(chunk);
+        }
+      }
+      break;
+    }
 
     buffer += decoder.decode(value, { stream: true });
-    const chunks = buffer.split('\n\n');
+    const chunks = buffer.split(/\r?\n\r?\n/);
     buffer = chunks.pop() ?? '';
 
     for (const chunk of chunks) {
-      const lines = chunk.split('\n');
-      for (const line of lines) {
-        if (!line.startsWith('data: ')) continue;
-        const raw = line.slice(6).trim();
-        if (!raw) continue;
-        try {
-          const parsed = JSON.parse(raw) as AgentEvent;
-          onEvent(parsed);
-        } catch {
-          // Ignore malformed chunk
-        }
-      }
+      processChunkBlock(chunk);
     }
   }
 }
