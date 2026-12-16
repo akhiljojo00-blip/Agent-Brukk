@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/components/filetree.tsx","./src/components/modelsettingsmodal.tsx","./src/components/planapprovalcard.tsx","./src/components/toolcallcard.tsx"],"version":"5.9.3"}
+{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/types.ts","./src/vite-env.d.ts","./src/components/filetree.tsx","./src/components/modelsettingsmodal.tsx","./src/components/planapprovalcard.tsx","./src/components/toolcallcard.tsx","./src/components/unlockmodal.tsx"],"version":"5.9.3"}

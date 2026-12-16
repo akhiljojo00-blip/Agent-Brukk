@@ -1,16 +1,16 @@
-# Forge Agent
+# Agent Brukk
 
 A local-first, full-stack AI coding agent built with **Node.js + TypeScript** (`/server`) and **React + Vite + Tailwind** (`/web`).
 
-Forge Agent features a multi-provider auto-switching router for free-tier & local LLMs, a strict mode-gated tool registry (**Plan Mode** vs. **Build Mode**), an Antigravity / Claude Code-compatible `SKILL.md` progressive-disclosure engine, and step-level JSONL telemetry.
+Agent Brukk features a multi-provider auto-switching router for free-tier & local LLMs, a strict mode-gated tool registry (**Plan Mode** vs. **Build Mode**), an Antigravity / Claude Code-compatible `SKILL.md` progressive-disclosure engine, and step-level JSONL telemetry.
 
 ---
 
 ## Workspace Preview
 
-![Forge Agent — Plan Mode (Read-only)](docs/plan-mode.png)
+![Agent Brukk — Plan Mode (Read-only)](docs/plan-mode.png)
 
-![Forge Agent — Build Mode (Write + Exec)](docs/build-mode.png)
+![Agent Brukk — Build Mode (Write + Exec)](docs/build-mode.png)
 
 ---
 
@@ -96,7 +96,7 @@ npm run build:web
 
 ---
 
-## Deterministic Eval Harness
+### Agent Brukk Eval Results
 
 Run the 5-fixture coding benchmark against your configured models:
 

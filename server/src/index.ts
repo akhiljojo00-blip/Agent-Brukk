@@ -1,3 +1,7 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express from 'express';
 import { z } from 'zod';
@@ -25,19 +29,58 @@ import { smartRouter } from './router.js';
 import { listRecentTraces, readTraceById } from './telemetry/tracer.js';
 import { getActivePlan } from './tools/planStore.js';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WEB_DIST_DIR = path.resolve(__dirname, '..', '..', 'web', 'dist');
+
 const app = express();
 const PORT = Number(process.env.PORT ?? 3002);
 const HOST = process.env.HOST ?? '127.0.0.1';
+const ACCESS_TOKEN =
+  (process.env.BRUKK_ACCESS_TOKEN || process.env.CINDER_ACCESS_TOKEN)?.trim() || '';
+
+function tokensMatch(expected: string, provided: string): boolean {
+  const a = crypto.createHash('sha256').update(expected).digest();
+  const b = crypto.createHash('sha256').update(provided).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 app.disable('x-powered-by');
 app.use(
   cors({
     origin: ['http://localhost:5173', 'http://127.0.0.1:5173'],
     methods: ['GET', 'POST', 'DELETE'],
-    allowedHeaders: ['Content-Type'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'x-brukk-token', 'x-cinder-token'],
   }),
 );
 app.use(express.json({ limit: '1mb' }));
+
+if (ACCESS_TOKEN) {
+  app.use('/api', (req, res, next) => {
+    const authHeader = req.headers.authorization;
+    const bearer =
+      typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+    const brukkToken =
+      typeof req.headers['x-brukk-token'] === 'string'
+        ? req.headers['x-brukk-token'].trim()
+        : '';
+    const cinderToken =
+      typeof req.headers['x-cinder-token'] === 'string'
+        ? req.headers['x-cinder-token'].trim()
+        : '';
+    const candidate = bearer || brukkToken || cinderToken;
+
+    if (!candidate || !tokensMatch(ACCESS_TOKEN, candidate)) {
+      res.status(401).json({
+        error: 'Unauthorized: valid Agent Brukk access token required.',
+        authRequired: true,
+      });
+      return;
+    }
+    next();
+  });
+}
 
 const SaveKeySchema = z.object({
   credential: z.string().trim().min(1, 'Credential is required').max(2048, 'Credential is too long'),
@@ -69,7 +112,7 @@ const AgentRunSchema = z.object({
 });
 
 app.get('/api/health', (_req, res) => {
-  res.json({ status: 'ok', service: 'forge-agent-server', timestamp: new Date().toISOString() });
+  res.json({ status: 'ok', service: 'agent-brukk-server', timestamp: new Date().toISOString() });
 });
 
 app.get('/api/workspace', (_req, res) => {
@@ -312,6 +355,19 @@ app.post('/api/chat/test', async (req, res) => {
   }
 });
 
+if (fs.existsSync(WEB_DIST_DIR)) {
+  app.use(express.static(WEB_DIST_DIR));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api/')) {
+      next();
+      return;
+    }
+    res.sendFile(path.join(WEB_DIST_DIR, 'index.html'));
+  });
+}
+
 app.listen(PORT, HOST, () => {
-  console.log(`Forge Agent server listening on http://${HOST}:${PORT}`);
+  console.log(
+    `Agent Brukk server listening on http://${HOST}:${PORT}${ACCESS_TOKEN ? ' (token-protected)' : ''}`,
+  );
 });

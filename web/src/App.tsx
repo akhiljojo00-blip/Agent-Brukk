@@ -5,10 +5,11 @@ import {
   BookOpen,
   CheckCircle2,
   FileText,
+  Flame,
   FolderTree,
-  Hammer,
   KeyRound,
   Loader2,
+  MessageSquare,
   RefreshCw,
   Send,
   Shield,
@@ -23,6 +24,7 @@ import {
   fetchTraceDetail,
   fetchTraces,
   fetchWorkspace,
+  setUnauthorizedHandler,
   setWorkspacePath,
   streamAgentRun,
 } from './api';
@@ -30,6 +32,7 @@ import { FileTree } from './components/FileTree';
 import { ModelSettingsModal } from './components/ModelSettingsModal';
 import { PlanApprovalCard } from './components/PlanApprovalCard';
 import { ToolCallCard } from './components/ToolCallCard';
+import { UnlockModal } from './components/UnlockModal';
 import type {
   AgentMode,
   FileTreeNode,
@@ -68,11 +71,14 @@ type StreamItem =
   | { id: string; kind: 'error'; error: string };
 
 type RightTab = 'plan' | 'terminal' | 'telemetry';
+type MobilePane = 'chat' | 'files' | 'inspect';
 
 export function App() {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [serverError, setServerError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [unlockOpen, setUnlockOpen] = useState(false);
+  const [mobilePane, setMobilePane] = useState<MobilePane>('chat');
 
   // Workspace & Mode
   const [workspaceInput, setWorkspaceInput] = useState('');
@@ -111,7 +117,7 @@ export function App() {
       setProviders(data.providers);
     } catch (err) {
       setServerError(
-        err instanceof Error ? err.message : 'Unable to reach Forge Agent server on :3002',
+        err instanceof Error ? err.message : 'Unable to reach Agent Brukk server on :3002',
       );
     }
   }, []);
@@ -148,10 +154,12 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    setUnauthorizedHandler(() => setUnlockOpen(true));
     void loadProviders();
     void loadWorkspace();
     void loadSkills();
     void loadTraces();
+    return () => setUnauthorizedHandler(null);
   }, [loadProviders, loadWorkspace, loadSkills, loadTraces]);
 
   useEffect(() => {
@@ -458,10 +466,10 @@ export function App() {
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2">
             <div className="flex h-7 w-7 items-center justify-center rounded-md bg-[#E58A3C] text-[#0D1014]">
-              <Hammer className="h-4 w-4 stroke-[2.25]" />
+              <Flame className="h-4 w-4 stroke-[2.25]" />
             </div>
             <span className="font-display text-sm font-bold tracking-tight text-[#E6EDF3]">
-              Forge Agent
+              Agent Brukk
             </span>
           </div>
 
@@ -517,7 +525,11 @@ export function App() {
       {/* Main 3-Pane Workspace */}
       <div className="flex min-h-0 flex-1">
         {/* Left Pane: Target Workspace, Mode Toggle & Live File Tree */}
-        <aside className="hidden w-72 shrink-0 flex-col border-r border-[#242C37] bg-[#13171D] lg:flex">
+        <aside
+          className={`${
+            mobilePane === 'files' ? 'flex w-full' : 'hidden'
+          } shrink-0 flex-col border-r border-[#242C37] bg-[#13171D] lg:flex lg:w-72`}
+        >
           <div className="space-y-3 border-b border-[#242C37] p-3.5">
             {/* Mode Toggle */}
             <div>
@@ -594,11 +606,12 @@ export function App() {
           <div className="flex-1 overflow-y-auto p-2">
             <FileTree
               nodes={workspaceTree}
-              onSelectFile={(relPath) =>
+              onSelectFile={(relPath) => {
                 setPrompt((prev) =>
                   prev ? `${prev} \`${relPath}\`` : `Inspect \`${relPath}\` and explain it.`,
-                )
-              }
+                );
+                setMobilePane('chat');
+              }}
             />
           </div>
 
@@ -657,7 +670,11 @@ export function App() {
         </aside>
 
         {/* Center Pane: Live SSE Agent Stream */}
-        <main className="flex min-w-0 flex-1 flex-col bg-[#0D1014]">
+        <main
+          className={`${
+            mobilePane === 'chat' ? 'flex' : 'hidden'
+          } min-w-0 flex-1 flex-col bg-[#0D1014] lg:flex`}
+        >
           <div className="flex-1 overflow-y-auto p-4 sm:p-6">
             {serverError && (
               <div className="mb-4 flex items-center gap-2 rounded-md border border-[#F87171]/40 bg-[#F87171]/10 px-3.5 py-2.5 text-xs text-[#F87171]">
@@ -920,8 +937,8 @@ export function App() {
                 }}
                 placeholder={
                   mode === 'plan'
-                    ? 'Ask Forge to inspect or design a plan (type / for skills)...'
-                    : 'Instruct Forge to build, edit files, or run commands (type / for skills)...'
+                    ? 'Ask Agent Brukk to inspect or design a plan (type / for skills)...'
+                    : 'Instruct Agent Brukk to build, edit files, or run commands (type / for skills)...'
                 }
                 className="flex-1 resize-none rounded-md border border-[#242C37] bg-[#0D1014] px-3 py-2 text-sm text-[#E6EDF3] placeholder:text-[#56606D] focus:border-[#E58A3C] focus:outline-none"
               />
@@ -950,7 +967,11 @@ export function App() {
         </main>
 
         {/* Right Pane: PLAN.md | Terminal Output | Router Telemetry */}
-        <aside className="hidden w-84 shrink-0 flex-col border-l border-[#242C37] bg-[#13171D] xl:flex">
+        <aside
+          className={`${
+            mobilePane === 'inspect' ? 'flex w-full' : 'hidden'
+          } shrink-0 flex-col border-l border-[#242C37] bg-[#13171D] lg:flex lg:w-84`}
+        >
           <div className="grid grid-cols-3 border-b border-[#242C37] text-xs font-medium">
             <button
               type="button"
@@ -1010,7 +1031,7 @@ export function App() {
                 </div>
               ) : (
                 <p className="text-xs text-[#8B949E]">
-                  No plan saved yet. Ask Forge in Plan Mode to create a plan and it will appear
+                  No plan saved yet. Ask Agent Brukk in Plan Mode to create a plan and it will appear
                   here (<code className="text-[#C9D1D9]">.forge/PLAN.md</code>).
                 </p>
               )
@@ -1181,14 +1202,64 @@ export function App() {
               </div>
             )}
           </div>
+
+          <div className="border-t border-[#242C37] px-3.5 py-2 text-right font-mono text-[10px] leading-tight text-[#56606D]">
+            <div>Developed by,</div>
+            <div className="text-[#E58A3C]/85">Akhil Jojo</div>
+          </div>
         </aside>
       </div>
+
+      {/* Mobile Bottom Tab Bar (< lg) */}
+      <nav
+        className="grid shrink-0 grid-cols-3 border-t border-[#242C37] bg-[#13171D] pb-[env(safe-area-inset-bottom)] lg:hidden"
+        aria-label="Mobile workspace navigation"
+      >
+        <button
+          type="button"
+          onClick={() => setMobilePane('chat')}
+          className={`flex flex-col items-center gap-0.5 py-2 text-[11px] font-medium transition ${
+            mobilePane === 'chat' ? 'text-[#E58A3C]' : 'text-[#8B949E]'
+          }`}
+        >
+          <MessageSquare className="h-4 w-4" />
+          Chat
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePane('files')}
+          className={`flex flex-col items-center gap-0.5 py-2 text-[11px] font-medium transition ${
+            mobilePane === 'files' ? 'text-[#E58A3C]' : 'text-[#8B949E]'
+          }`}
+        >
+          <FolderTree className="h-4 w-4" />
+          Files &amp; Skills
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePane('inspect')}
+          className={`flex flex-col items-center gap-0.5 py-2 text-[11px] font-medium transition ${
+            mobilePane === 'inspect' ? 'text-[#E58A3C]' : 'text-[#8B949E]'
+          }`}
+        >
+          <Terminal className="h-4 w-4" />
+          Plan / Terminal
+        </button>
+      </nav>
 
       <ModelSettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         providers={providers}
         onUpdated={loadProviders}
+      />
+
+      <UnlockModal
+        open={unlockOpen}
+        onUnlocked={async () => {
+          setUnlockOpen(false);
+          await Promise.all([loadProviders(), loadWorkspace(), loadSkills(), loadTraces()]);
+        }}
       />
     </div>
   );

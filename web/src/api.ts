@@ -9,6 +9,53 @@ import type {
   WorkspaceResponse,
 } from './types';
 
+const TOKEN_STORAGE_KEY = 'cinder_access_token';
+let unauthorizedHandler: (() => void) | null = null;
+
+export function getAccessToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function setAccessToken(token: string): void {
+  try {
+    const trimmed = token.trim();
+    if (trimmed) {
+      localStorage.setItem(TOKEN_STORAGE_KEY, trimmed);
+    } else {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function setUnauthorizedHandler(fn: (() => void) | null): void {
+  unauthorizedHandler = fn;
+}
+
+function authHeaders(extra?: Record<string, string>): Record<string, string> {
+  const token = getAccessToken();
+  return {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(extra ?? {}),
+  };
+}
+
+async function apiFetch(input: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(input, {
+    ...init,
+    headers: authHeaders(init?.headers as Record<string, string> | undefined),
+  });
+  if (res.status === 401) {
+    unauthorizedHandler?.();
+  }
+  return res;
+}
+
 async function parseJson<T>(res: Response): Promise<T> {
   const data = await res.json();
   if (!res.ok) {
@@ -21,8 +68,15 @@ async function parseJson<T>(res: Response): Promise<T> {
   return data as T;
 }
 
+export async function verifyAccessToken(token: string): Promise<boolean> {
+  const res = await fetch('/api/health', {
+    headers: token.trim() ? { Authorization: `Bearer ${token.trim()}` } : {},
+  });
+  return res.ok;
+}
+
 export async function fetchProviders(): Promise<ProvidersResponse> {
-  const res = await fetch('/api/providers');
+  const res = await apiFetch('/api/providers');
   return parseJson<ProvidersResponse>(res);
 }
 
@@ -35,7 +89,7 @@ export async function saveProviderKey(
   hint: string | null;
   discoveredModels: string[];
 }> {
-  const res = await fetch(`/api/providers/${providerId}/key`, {
+  const res = await apiFetch(`/api/providers/${providerId}/key`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ credential }),
@@ -44,36 +98,36 @@ export async function saveProviderKey(
 }
 
 export async function deleteProviderKey(providerId: ProviderId): Promise<void> {
-  const res = await fetch(`/api/providers/${providerId}/key`, {
+  const res = await apiFetch(`/api/providers/${providerId}/key`, {
     method: 'DELETE',
   });
   await parseJson(res);
 }
 
 export async function fetchWorkspace(): Promise<WorkspaceResponse> {
-  const res = await fetch('/api/workspace');
+  const res = await apiFetch('/api/workspace');
   return parseJson<WorkspaceResponse>(res);
 }
 
 export async function fetchSkills(): Promise<{ skills: SkillSummary[] }> {
-  const res = await fetch('/api/skills');
+  const res = await apiFetch('/api/skills');
   return parseJson<{ skills: SkillSummary[] }>(res);
 }
 
 export async function fetchTraces(): Promise<{ traces: TraceSummary[] }> {
-  const res = await fetch('/api/traces');
+  const res = await apiFetch('/api/traces');
   return parseJson<{ traces: TraceSummary[] }>(res);
 }
 
 export async function fetchTraceDetail(
   runId: string,
 ): Promise<{ runId: string; spans: TraceSpan[] }> {
-  const res = await fetch(`/api/traces/${encodeURIComponent(runId)}`);
+  const res = await apiFetch(`/api/traces/${encodeURIComponent(runId)}`);
   return parseJson<{ runId: string; spans: TraceSpan[] }>(res);
 }
 
 export async function setWorkspacePath(path: string): Promise<WorkspaceResponse> {
-  const res = await fetch('/api/workspace', {
+  const res = await apiFetch('/api/workspace', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ path }),
@@ -91,7 +145,7 @@ export async function streamAgentRun(
   onEvent: (event: AgentEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
-  const res = await fetch('/api/agent/run', {
+  const res = await apiFetch('/api/agent/run', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
