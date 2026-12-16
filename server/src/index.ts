@@ -2,6 +2,7 @@ import cors from 'cors';
 import express from 'express';
 import { z } from 'zod';
 import { runAgentLoop } from './core/loop.js';
+import { discoverSkills } from './core/skills.js';
 import {
   GuardrailError,
   getWorkspaceRoot,
@@ -107,6 +108,10 @@ app.get('/api/workspace/tree', (_req, res) => {
 
 app.get('/api/plan', (_req, res) => {
   res.json({ plan: getActivePlan() });
+});
+
+app.get('/api/skills', (_req, res) => {
+  res.json({ skills: discoverSkills() });
 });
 
 app.post('/api/agent/run', async (req, res) => {

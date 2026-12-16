@@ -3,6 +3,7 @@ import type {
   AgentMode,
   ProviderId,
   ProvidersResponse,
+  SkillSummary,
   WorkspaceResponse,
 } from './types';
 
@@ -50,6 +51,11 @@ export async function deleteProviderKey(providerId: ProviderId): Promise<void> {
 export async function fetchWorkspace(): Promise<WorkspaceResponse> {
   const res = await fetch('/api/workspace');
   return parseJson<WorkspaceResponse>(res);
+}
+
+export async function fetchSkills(): Promise<{ skills: SkillSummary[] }> {
+  const res = await fetch('/api/skills');
+  return parseJson<{ skills: SkillSummary[] }>(res);
 }
 
 export async function setWorkspacePath(path: string): Promise<WorkspaceResponse> {

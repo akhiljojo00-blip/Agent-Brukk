@@ -1,6 +1,13 @@
 export type ProviderId = 'google' | 'nvidia' | 'groq' | 'openrouter' | 'ollama';
 export type TaskRole = 'architect' | 'code' | 'fast';
 export type AgentMode = 'plan' | 'build';
+export type SkillSource = 'built-in' | 'global' | 'project';
+
+export interface SkillSummary {
+  name: string;
+  description: string;
+  source: SkillSource;
+}
 
 export interface ModelCooldown {
   until: number;
@@ -101,6 +108,13 @@ export type AgentEvent =
       stderr: string;
       exitCode: number | null;
       timedOut: boolean;
+    }
+  | {
+      type: 'skill_activated';
+      name: string;
+      source: SkillSource;
+      description: string;
+      references: string[];
     }
   | { type: 'message'; content: string; providerId: ProviderId; modelId: string }
   | { type: 'error'; error: string }
