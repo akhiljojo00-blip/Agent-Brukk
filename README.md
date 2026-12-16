@@ -6,6 +6,14 @@ Forge Agent features a multi-provider auto-switching router for free-tier & loca
 
 ---
 
+## Workspace Preview
+
+![Forge Agent — Plan Mode (Read-only)](docs/plan-mode.png)
+
+![Forge Agent — Build Mode (Write + Exec)](docs/build-mode.png)
+
+---
+
 ## Architecture
 
 ```mermaid
