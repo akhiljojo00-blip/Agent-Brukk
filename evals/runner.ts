@@ -79,6 +79,8 @@ async function evaluateFixture(fixtureDir: string, spec: EvalSpec): Promise<Eval
             toolHistory.push(event.name);
           } else if (event.type === 'router_failover') {
             failovers += event.attempts.length;
+          } else if (event.type === 'router_wait') {
+            console.log(`   [router_wait] ${event.reason}`);
           }
         },
       );
@@ -107,8 +109,15 @@ async function evaluateFixture(fixtureDir: string, spec: EvalSpec): Promise<Eval
   );
   const lastRunCmd = toolHistory.lastIndexOf('run_command');
 
-  const readBeforeEdit = firstRead !== -1 && (firstEdit === -1 || firstRead < firstEdit);
-  const verifyAfterEdit = lastEdit === -1 || (lastRunCmd !== -1 && lastRunCmd > lastEdit);
+  const readBeforeEdit =
+    toolHistory.length > 0 &&
+    firstRead !== -1 &&
+    (firstEdit === -1 || firstRead < firstEdit);
+  const verifyAfterEdit =
+    toolHistory.length > 0 &&
+    (lastEdit === -1
+      ? lastRunCmd !== -1
+      : lastRunCmd !== -1 && lastRunCmd > lastEdit);
 
   return {
     id: spec.id,
@@ -138,6 +147,12 @@ function printMarkdownTable(results: EvalResult[]): void {
 }
 
 async function main(): Promise<void> {
+  // Ensure local server TypeScript binary (tsc) is on PATH for temp sandboxes
+  const localBin = path.resolve(__dirname, '..', 'server', 'node_modules', '.bin');
+  if (fs.existsSync(localBin)) {
+    process.env.PATH = `${localBin}${path.delimiter}${process.env.PATH ?? ''}`;
+  }
+
   const candidates = smartRouter.getCandidates('code', true);
   if (candidates.length === 0) {
     console.error(
@@ -150,11 +165,19 @@ async function main(): Promise<void> {
   const fixtures = loadFixtures();
   const results: EvalResult[] = [];
 
-  for (const { dir, spec } of fixtures) {
+  for (let i = 0; i < fixtures.length; i++) {
+    const { dir, spec } = fixtures[i];
+    if (i > 0) {
+      await new Promise((r) => setTimeout(r, 5000));
+    }
     console.log(`Running eval: ${spec.id} (${spec.title})...`);
     const result = await evaluateFixture(dir, spec);
     results.push(result);
-    console.log(` -> ${result.passed ? 'PASS' : 'FAIL'} (${result.steps} steps, ${result.latencyMs}ms)`);
+    if (result.passed) {
+      console.log(` -> PASS (${result.steps} steps, ${result.latencyMs}ms)`);
+    } else {
+      console.log(` -> FAIL (${result.steps} steps, ${result.latencyMs}ms) — Error: ${result.note}`);
+    }
   }
 
   printMarkdownTable(results);

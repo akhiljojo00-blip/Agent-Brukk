@@ -62,6 +62,7 @@ export type TraceSpan =
       totalSteps: number;
       finalStatus: 'completed' | 'max_steps' | 'aborted' | 'error';
       durationMs: number;
+      error?: string;
       timestamp: string;
     };
 
@@ -186,6 +187,7 @@ export class RunTracer {
   public logRunEnd(
     totalSteps: number,
     finalStatus: 'completed' | 'max_steps' | 'aborted' | 'error',
+    error?: string,
   ): void {
     this.writeSpan({
       type: 'run_end',
@@ -193,6 +195,7 @@ export class RunTracer {
       totalSteps,
       finalStatus,
       durationMs: Date.now() - this.startedAtMs,
+      ...(error ? { error } : {}),
       timestamp: new Date().toISOString(),
     });
   }

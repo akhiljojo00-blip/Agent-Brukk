@@ -239,6 +239,10 @@ export function App() {
                 break;
               }
 
+              case 'router_wait':
+                setThinkingLabel(`Step ${event.step} · ${event.reason}`);
+                break;
+
               case 'telemetry':
                 setTelemetryLogs((prev) => [
                   {

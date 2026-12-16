@@ -10,9 +10,19 @@ import {
   sanitizeErrorMessage,
 } from './providers.js';
 
-const FAILOVER_STATUS_CODES = new Set([429, 402, 503, 401]);
-const TRANSIENT_COOLDOWN_MS = 60_000;
+const FAILOVER_STATUS_CODES = new Set([429, 402, 503, 401, 404, 400, 410]);
+const DEFAULT_TRANSIENT_COOLDOWN_MS = 25_000;
 const AUTH_COOLDOWN_MS = 300_000;
+const MAX_WAIT_CYCLE_MS = 40_000;
+const MAX_WAIT_CYCLES = 2;
+
+const PROVIDER_PRIORITY: Record<ProviderId, number> = {
+  google: 1,
+  groq: 2,
+  nvidia: 3,
+  openrouter: 5,
+  ollama: 6,
+};
 
 export interface CooldownEntry {
   key: string;
@@ -20,6 +30,7 @@ export interface CooldownEntry {
   modelId: string;
   until: number;
   statusCode: number;
+  transient: boolean;
   reason: string;
 }
 
@@ -39,6 +50,8 @@ export interface RouteCompletionInput {
   tools?: OpenAI.Chat.Completions.ChatCompletionTool[];
   temperature?: number;
   maxTokens?: number;
+  signal?: AbortSignal;
+  onWait?: (info: { waitMs: number; cycle: number; reason: string }) => void;
 }
 
 export interface RouteCompletionOutput {
@@ -53,6 +66,71 @@ export interface RouteCompletionOutput {
     totalTokens: number;
   } | null;
   trace: FailoverAttempt[];
+}
+
+function parseRetryDelayMs(err: unknown, message: string, statusCode?: number): number {
+  if (
+    statusCode === 401 ||
+    statusCode === 402 ||
+    statusCode === 404 ||
+    statusCode === 400 ||
+    statusCode === 410
+  ) {
+    return AUTH_COOLDOWN_MS;
+  }
+
+  // Check retry-after header if present on SDK error
+  if (err && typeof err === 'object') {
+    const record = err as Record<string, unknown>;
+    const headers = record.headers as Record<string, unknown> | { get?: (k: string) => string | null } | undefined;
+    let retryAfterRaw: string | null = null;
+    if (headers && typeof (headers as { get?: unknown }).get === 'function') {
+      retryAfterRaw = (headers as { get: (k: string) => string | null }).get('retry-after');
+    } else if (headers && typeof headers === 'object') {
+      const val = (headers as Record<string, unknown>)['retry-after'];
+      if (typeof val === 'string' || typeof val === 'number') {
+        retryAfterRaw = String(val);
+      }
+    }
+    if (retryAfterRaw) {
+      const secs = Number(retryAfterRaw);
+      if (!Number.isNaN(secs) && secs > 0) {
+        return Math.min(Math.max(Math.ceil(secs * 1000), 1000), 120_000);
+      }
+    }
+  }
+
+  // Regex-match "try again in 21s" or "try again in 12.5s"
+  const match = message.match(/try again in (\d+(?:\.\d+)?)s/i);
+  if (match) {
+    const secs = Number(match[1]);
+    if (!Number.isNaN(secs) && secs > 0) {
+      return Math.min(Math.max(Math.ceil(secs * 1000), 1000), 120_000);
+    }
+  }
+
+  return DEFAULT_TRANSIENT_COOLDOWN_MS;
+}
+
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    const err = new Error('Aborted');
+    err.name = 'AbortError';
+    return Promise.reject(err);
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      reject(err);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export class SmartModelRouter {
@@ -76,16 +154,18 @@ export class SmartModelRouter {
     modelId: string,
     statusCode: number,
     reason: string,
+    err?: unknown,
   ): void {
     const key = this.modelKey(providerId, modelId);
-    const duration =
-      statusCode === 401 || statusCode === 402 ? AUTH_COOLDOWN_MS : TRANSIENT_COOLDOWN_MS;
+    const transient = statusCode === 429 || statusCode === 503;
+    const duration = parseRetryDelayMs(err, reason, statusCode);
     this.cooldowns.set(key, {
       key,
       providerId,
       modelId,
       until: Date.now() + duration,
       statusCode,
+      transient,
       reason,
     });
   }
@@ -117,18 +197,37 @@ export class SmartModelRouter {
       if (this.cooldowns.has(key)) return false;
 
       return true;
-    }).sort((a, b) => a.priority - b.priority);
+    }).sort((a, b) => {
+      const pDiff =
+        (PROVIDER_PRIORITY[a.providerId] ?? 99) - (PROVIDER_PRIORITY[b.providerId] ?? 99);
+      if (pDiff !== 0) return pDiff;
+      return a.priority - b.priority;
+    });
+  }
+
+  private findShortestTransientWaitMs(role: TaskRole, requireTools: boolean): number | null {
+    this.pruneExpiredCooldowns();
+    const now = Date.now();
+    let shortest: number | null = null;
+
+    for (const model of MODEL_CATALOG) {
+      if (!model.roles.includes(role)) continue;
+      if (requireTools && !model.supportsTools) continue;
+      if (!getProviderCredential(model.providerId)) continue;
+
+      const cd = this.cooldowns.get(this.modelKey(model.providerId, model.id));
+      if (!cd || !cd.transient) continue;
+
+      const remaining = cd.until - now;
+      if (remaining > 0 && (shortest === null || remaining < shortest)) {
+        shortest = remaining;
+      }
+    }
+
+    return shortest;
   }
 
   public async routeCompletion(input: RouteCompletionInput): Promise<RouteCompletionOutput> {
-    const candidates = this.getCandidates(input.role, input.requireTools);
-
-    if (candidates.length === 0) {
-      throw new Error(
-        `No active models available for role="${input.role}"${input.requireTools ? ' with tool-calling support' : ''}. Add and validate at least one provider in Model Settings.`,
-      );
-    }
-
     const trace: FailoverAttempt[] = [];
     const basePayload: Omit<OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming, 'model'> = {
       messages: input.messages,
@@ -139,67 +238,131 @@ export class SmartModelRouter {
         : {}),
     };
 
-    for (const candidate of candidates) {
-      const credential = getProviderCredential(candidate.providerId);
-      if (!credential) continue;
+    for (let waitCycle = 0; waitCycle <= MAX_WAIT_CYCLES; waitCycle++) {
+      if (input.signal?.aborted) {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
 
-      const client = createOpenAIClient(candidate.providerId, credential);
-      const startedAt = Date.now();
+      const candidates = this.getCandidates(input.role, input.requireTools);
 
-      try {
-        const completion = await client.chat.completions.create({
-          ...basePayload,
-          model: candidate.id,
-        });
-
-        const choice = completion.choices[0];
-        const latencyMs = Date.now() - startedAt;
-
-        trace.push({
-          providerId: candidate.providerId,
-          modelId: candidate.id,
-          status: 'success',
-          latencyMs,
-        });
-
-        return {
-          content: choice?.message?.content ?? '',
-          toolCalls: choice?.message?.tool_calls ?? [],
-          providerId: candidate.providerId,
-          modelId: candidate.id,
-          displayName: candidate.displayName,
-          usage: completion.usage
-            ? {
-                promptTokens: completion.usage.prompt_tokens,
-                completionTokens: completion.usage.completion_tokens,
-                totalTokens: completion.usage.total_tokens,
-              }
-            : null,
-          trace,
-        };
-      } catch (err: unknown) {
-        const latencyMs = Date.now() - startedAt;
-        const statusCode = getHttpStatus(err);
-        const message = sanitizeErrorMessage(err, candidate.providerId === 'ollama' ? undefined : credential);
-
-        trace.push({
-          providerId: candidate.providerId,
-          modelId: candidate.id,
-          status: 'failed',
-          statusCode,
-          error: message,
-          latencyMs,
-        });
-
-        if (statusCode !== undefined && FAILOVER_STATUS_CODES.has(statusCode)) {
-          this.putOnCooldown(candidate.providerId, candidate.id, statusCode, message);
+      if (candidates.length === 0) {
+        const shortestWait = this.findShortestTransientWaitMs(input.role, input.requireTools);
+        if (shortestWait !== null && shortestWait <= MAX_WAIT_CYCLE_MS && waitCycle < MAX_WAIT_CYCLES) {
+          const waitMs = shortestWait + 1000;
+          input.onWait?.({
+            waitMs,
+            cycle: waitCycle + 1,
+            reason: `All candidates on transient rate-limit cooldown; waiting ${Math.ceil(waitMs / 1000)}s`,
+          });
+          await sleepWithSignal(waitMs, input.signal);
           continue;
         }
 
-        // For non-failover errors (e.g. network timeout or model not found on local Ollama),
-        // also try the next candidate if one exists, putting it on short cooldown.
-        this.putOnCooldown(candidate.providerId, candidate.id, statusCode ?? 500, message);
+        if (trace.length > 0) {
+          const summary = trace
+            .map((t) => `${t.providerId}:${t.modelId} (${t.statusCode ?? 'ERR'}: ${t.error})`)
+            .join(' -> ');
+          throw new Error(`All candidate models failed. Trace: ${summary}`);
+        }
+
+        throw new Error(
+          `No active models available for role="${input.role}"${input.requireTools ? ' with tool-calling support' : ''}. Add and validate at least one provider in Model Settings.`,
+        );
       }
+
+      for (const candidate of candidates) {
+        if (input.signal?.aborted) {
+          const err = new Error('Aborted');
+          err.name = 'AbortError';
+          throw err;
+        }
+
+        const credential = getProviderCredential(candidate.providerId);
+        if (!credential) continue;
+
+        const client = createOpenAIClient(candidate.providerId, credential);
+        const startedAt = Date.now();
+
+        try {
+          const completion = await client.chat.completions.create(
+            {
+              ...basePayload,
+              model: candidate.id,
+            },
+            { signal: input.signal },
+          );
+
+          const choice = completion.choices[0];
+          const latencyMs = Date.now() - startedAt;
+
+          trace.push({
+            providerId: candidate.providerId,
+            modelId: candidate.id,
+            status: 'success',
+            latencyMs,
+          });
+
+          return {
+            content: choice?.message?.content ?? '',
+            toolCalls: choice?.message?.tool_calls ?? [],
+            providerId: candidate.providerId,
+            modelId: candidate.id,
+            displayName: candidate.displayName,
+            usage: completion.usage
+              ? {
+                  promptTokens: completion.usage.prompt_tokens,
+                  completionTokens: completion.usage.completion_tokens,
+                  totalTokens: completion.usage.total_tokens,
+                }
+              : null,
+            trace,
+          };
+        } catch (err: unknown) {
+          if ((err as Error)?.name === 'AbortError' || input.signal?.aborted) {
+            throw err;
+          }
+
+          const latencyMs = Date.now() - startedAt;
+          const statusCode = getHttpStatus(err);
+          const message = sanitizeErrorMessage(
+            err,
+            candidate.providerId === 'ollama' ? undefined : credential,
+          );
+
+          trace.push({
+            providerId: candidate.providerId,
+            modelId: candidate.id,
+            status: 'failed',
+            statusCode,
+            error: message,
+            latencyMs,
+          });
+
+          if (statusCode !== undefined && FAILOVER_STATUS_CODES.has(statusCode)) {
+            this.putOnCooldown(candidate.providerId, candidate.id, statusCode, message, err);
+            continue;
+          }
+
+          this.putOnCooldown(candidate.providerId, candidate.id, statusCode ?? 503, message, err);
+        }
+      }
+
+      // All candidates tried in this cycle failed; check if we can wait for a transient cooldown
+      const shortestWait = this.findShortestTransientWaitMs(input.role, input.requireTools);
+      if (shortestWait !== null && shortestWait <= MAX_WAIT_CYCLE_MS && waitCycle < MAX_WAIT_CYCLES) {
+        const waitMs = shortestWait + 1000;
+        input.onWait?.({
+          waitMs,
+          cycle: waitCycle + 1,
+          reason: `All candidates rate-limited; waiting ${Math.ceil(waitMs / 1000)}s before retry`,
+        });
+        await sleepWithSignal(waitMs, input.signal);
+        continue;
+      }
+
+      break;
     }
 
     const summary = trace

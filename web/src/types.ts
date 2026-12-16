@@ -88,6 +88,7 @@ export interface WorkspaceResponse {
 export type AgentEvent =
   | { type: 'thinking'; step: number; mode: AgentMode; role: TaskRole }
   | { type: 'router_failover'; step: number; attempts: FailoverAttempt[] }
+  | { type: 'router_wait'; step: number; waitMs: number; cycle: number; reason: string }
   | {
       type: 'telemetry';
       step: number;

@@ -25,6 +25,13 @@ export type AgentEvent =
       attempts: FailoverAttempt[];
     }
   | {
+      type: 'router_wait';
+      step: number;
+      waitMs: number;
+      cycle: number;
+      reason: string;
+    }
+  | {
       type: 'telemetry';
       step: number;
       providerId: ProviderId;
@@ -113,6 +120,7 @@ function buildSystemPrompt(mode: AgentMode, skills: SkillSummary[]): string {
     base.push(
       'Current mode: BUILD MODE (read + write + command execution).',
       'Prefer apply_diff for surgical edits to existing files and create_file for new files. Use run_command to verify builds or tests.',
+      'Do not repeat the same failing tool call with identical arguments; inspect the error and adjust.',
     );
     const activePlan = getActivePlan();
     if (activePlan) {
@@ -204,7 +212,17 @@ export async function runAgentLoop(
         messages,
         tools,
         temperature: input.mode === 'plan' ? 0.2 : 0.1,
-        maxTokens: 2048,
+        maxTokens: 4096,
+        signal: input.signal,
+        onWait: (info) => {
+          emit({
+            type: 'router_wait',
+            step,
+            waitMs: info.waitMs,
+            cycle: info.cycle,
+            reason: info.reason,
+          });
+        },
       });
 
       const successAttempt = completion.trace.find((t) => t.status === 'success');
@@ -334,7 +352,8 @@ export async function runAgentLoop(
     emit({ type: 'done', stepsUsed: maxSteps, reason: 'max_steps' });
     return { runId: tracer.runId, stepsUsed: maxSteps, finalStatus: 'max_steps' };
   } catch (err) {
-    tracer.logRunEnd(stepsUsed, 'error');
+    const errMsg = err instanceof Error ? err.message : 'Agent loop error';
+    tracer.logRunEnd(stepsUsed, 'error', errMsg);
     throw err;
   }
 }

@@ -98,8 +98,10 @@ npm run eval
 
 | Fixture | Pass | Read-First | Verify-After | Steps | Latency | Failovers |
 |---|---|---|---|---|---|---|
-| `01-fix-bug` | — | — | — | — | — | — |
-| `02-edge-case` | — | — | — | — | — | — |
-| `03-type-error` | — | — | — | — | — | — |
-| `04-write-test` | — | — | — | — | — | — |
-| `05-refactor` | — | — | — | — | — | — |
+| `01-fix-bug` | PASS | Yes | Yes | 6 | 12708ms | 4 |
+| `02-edge-case` | PASS | Yes | Yes | 4 | 5897ms | 0 |
+| `03-type-error` | PASS | Yes | Yes | 12 | 37964ms | 9 |
+| `04-write-test` | PASS | Yes | Yes | 8 | 21382ms | 4 |
+| `05-refactor` | PASS | Yes | Yes | 4 | 8187ms | 0 |
+
+**Score:** 5/5 passed (100% tool-call discipline, 17 live free-tier failovers recovered)
