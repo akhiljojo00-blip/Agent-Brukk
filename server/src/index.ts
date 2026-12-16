@@ -22,6 +22,7 @@ import {
   validateProviderCredential,
 } from './providers.js';
 import { smartRouter } from './router.js';
+import { listRecentTraces, readTraceById } from './telemetry/tracer.js';
 import { getActivePlan } from './tools/planStore.js';
 
 const app = express();
@@ -112,6 +113,23 @@ app.get('/api/plan', (_req, res) => {
 
 app.get('/api/skills', (_req, res) => {
   res.json({ skills: discoverSkills() });
+});
+
+app.get('/api/traces', (_req, res) => {
+  res.json({ traces: listRecentTraces(25) });
+});
+
+app.get('/api/traces/:runId', (req, res) => {
+  try {
+    const spans = readTraceById(req.params.runId);
+    if (!spans) {
+      res.status(404).json({ error: `Trace "${req.params.runId}" not found.` });
+      return;
+    }
+    res.json({ runId: req.params.runId, spans });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid runId' });
+  }
 });
 
 app.post('/api/agent/run', async (req, res) => {

@@ -1,0 +1,6 @@
+{
+  "id": "04-write-test",
+  "title": "Write unit tests for slugify",
+  "prompt": "Read src/slugify.ts and write comprehensive unit tests in src/slugify.test.ts using node:test and node:assert/strict. Verify with `node --test src/slugify.test.ts`.",
+  "verifyCommand": "node --test src/slugify.test.ts"
+}

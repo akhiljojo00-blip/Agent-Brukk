@@ -8,6 +8,7 @@ import {
   executeModeGatedTool,
   getOpenAIToolsForMode,
 } from '../tools/registry.js';
+import { RunTracer } from '../telemetry/tracer.js';
 import {
   type SkillSource,
   type SkillSummary,
@@ -134,17 +135,19 @@ function safeParseArgs(raw: string): unknown {
 export async function runAgentLoop(
   input: RunAgentLoopInput,
   emit: (event: AgentEvent) => void,
-): Promise<void> {
+): Promise<{ runId: string; stepsUsed: number; finalStatus: 'completed' | 'max_steps' | 'aborted' | 'error' }> {
   const maxSteps = Math.min(Math.max(input.maxSteps ?? 15, 1), 30);
   const role: TaskRole = input.mode === 'plan' ? 'architect' : 'code';
   const tools = getOpenAIToolsForMode(input.mode);
   const availableSkills = discoverSkills();
   const slashSkills = extractSlashSkills(input.prompt, availableSkills);
+  const tracer = new RunTracer(input.mode, getWorkspaceRoot());
 
   const preloadedSkillMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [];
   for (const s of slashSkills) {
     try {
       const loaded = loadSkill(s.name);
+      tracer.logSkillActivated({ step: 0, name: loaded.name, source: loaded.source });
       emit({
         type: 'skill_activated',
         name: loaded.name,
@@ -182,112 +185,156 @@ export async function runAgentLoop(
     { role: 'user', content: input.prompt },
   ];
 
-  for (let step = 1; step <= maxSteps; step++) {
-    if (input.signal?.aborted) {
-      emit({ type: 'done', stepsUsed: step - 1, reason: 'aborted' });
-      return;
-    }
+  let stepsUsed = 0;
 
-    emit({ type: 'thinking', step, mode: input.mode, role });
+  try {
+    for (let step = 1; step <= maxSteps; step++) {
+      stepsUsed = step;
+      if (input.signal?.aborted) {
+        tracer.logRunEnd(step - 1, 'aborted');
+        emit({ type: 'done', stepsUsed: step - 1, reason: 'aborted' });
+        return { runId: tracer.runId, stepsUsed: step - 1, finalStatus: 'aborted' };
+      }
 
-    const completion = await smartRouter.routeCompletion({
-      role,
-      requireTools: true,
-      messages,
-      tools,
-      temperature: input.mode === 'plan' ? 0.2 : 0.1,
-      maxTokens: 2048,
-    });
+      emit({ type: 'thinking', step, mode: input.mode, role });
 
-    const failedAttempts = completion.trace.filter((t) => t.status === 'failed');
-    if (failedAttempts.length > 0) {
-      emit({ type: 'router_failover', step, attempts: failedAttempts });
-    }
+      const completion = await smartRouter.routeCompletion({
+        role,
+        requireTools: true,
+        messages,
+        tools,
+        temperature: input.mode === 'plan' ? 0.2 : 0.1,
+        maxTokens: 2048,
+      });
 
-    emit({
-      type: 'telemetry',
-      step,
-      providerId: completion.providerId,
-      modelId: completion.modelId,
-      displayName: completion.displayName,
-      usage: completion.usage,
-      trace: completion.trace,
-    });
-
-    if (completion.toolCalls.length === 0) {
-      emit({
-        type: 'message',
-        content: completion.content,
+      const successAttempt = completion.trace.find((t) => t.status === 'success');
+      tracer.logLlmRequest({
+        step,
         providerId: completion.providerId,
         modelId: completion.modelId,
+        role,
+        latencyMs: successAttempt?.latencyMs ?? 0,
+        usage: completion.usage,
       });
-      emit({ type: 'done', stepsUsed: step, reason: 'completed' });
-      return;
-    }
 
-    messages.push({
-      role: 'assistant',
-      content: completion.content || null,
-      tool_calls: completion.toolCalls,
-    });
-
-    for (const tc of completion.toolCalls) {
-      if (input.signal?.aborted) {
-        emit({ type: 'done', stepsUsed: step, reason: 'aborted' });
-        return;
+      const failedAttempts = completion.trace.filter((t) => t.status === 'failed');
+      if (failedAttempts.length > 0) {
+        for (const failed of failedAttempts) {
+          tracer.logFailover({
+            step,
+            from: `${failed.providerId}:${failed.modelId}`,
+            to: `${completion.providerId}:${completion.modelId}`,
+            statusCode: failed.statusCode,
+          });
+        }
+        emit({ type: 'router_failover', step, attempts: failedAttempts });
       }
 
-      const args = safeParseArgs(tc.function.arguments);
       emit({
-        type: 'tool_call',
+        type: 'telemetry',
         step,
-        id: tc.id,
-        name: tc.function.name,
-        args,
+        providerId: completion.providerId,
+        modelId: completion.modelId,
+        displayName: completion.displayName,
+        usage: completion.usage,
+        trace: completion.trace,
       });
 
-      const result = await executeModeGatedTool(
-        input.mode,
-        tc.function.name,
-        args,
-        input.signal,
-      );
-
-      emit({
-        type: 'tool_result',
-        step,
-        id: tc.id,
-        name: tc.function.name,
-        ok: result.ok,
-        output: result.output,
-      });
-
-      if (result.plan) {
-        emit({ type: 'plan_ready', plan: result.plan });
-      }
-      if (result.skill) {
+      if (completion.toolCalls.length === 0) {
         emit({
-          type: 'skill_activated',
-          name: result.skill.name,
-          source: result.skill.source,
-          description: result.skill.description,
-          references: result.skill.references,
+          type: 'message',
+          content: completion.content,
+          providerId: completion.providerId,
+          modelId: completion.modelId,
         });
-      }
-      if (result.diff) {
-        emit({ type: 'diff_applied', path: result.diff.path, preview: result.diff.preview });
-      }
-      if (result.terminal) {
-        emit({ type: 'terminal_output', ...result.terminal });
+        tracer.logRunEnd(step, 'completed');
+        emit({ type: 'done', stepsUsed: step, reason: 'completed' });
+        return { runId: tracer.runId, stepsUsed: step, finalStatus: 'completed' };
       }
 
       messages.push({
-        role: 'tool',
-        tool_call_id: tc.id,
-        content: result.output,
+        role: 'assistant',
+        content: completion.content || null,
+        tool_calls: completion.toolCalls,
       });
-    }
-  }
 
-  emit({ type: 'done', stepsUsed: maxSteps, reason: 'max_steps' });
+      for (const tc of completion.toolCalls) {
+        if (input.signal?.aborted) {
+          tracer.logRunEnd(step, 'aborted');
+          emit({ type: 'done', stepsUsed: step, reason: 'aborted' });
+          return { runId: tracer.runId, stepsUsed: step, finalStatus: 'aborted' };
+        }
+
+        const args = safeParseArgs(tc.function.arguments);
+        emit({
+          type: 'tool_call',
+          step,
+          id: tc.id,
+          name: tc.function.name,
+          args,
+        });
+
+        const toolStart = Date.now();
+        const result = await executeModeGatedTool(
+          input.mode,
+          tc.function.name,
+          args,
+          input.signal,
+        );
+        tracer.logToolCall({
+          step,
+          name: tc.function.name,
+          args,
+          durationMs: Date.now() - toolStart,
+          ok: result.ok,
+        });
+
+        emit({
+          type: 'tool_result',
+          step,
+          id: tc.id,
+          name: tc.function.name,
+          ok: result.ok,
+          output: result.output,
+        });
+
+        if (result.plan) {
+          emit({ type: 'plan_ready', plan: result.plan });
+        }
+        if (result.skill) {
+          tracer.logSkillActivated({
+            step,
+            name: result.skill.name,
+            source: result.skill.source,
+          });
+          emit({
+            type: 'skill_activated',
+            name: result.skill.name,
+            source: result.skill.source,
+            description: result.skill.description,
+            references: result.skill.references,
+          });
+        }
+        if (result.diff) {
+          emit({ type: 'diff_applied', path: result.diff.path, preview: result.diff.preview });
+        }
+        if (result.terminal) {
+          emit({ type: 'terminal_output', ...result.terminal });
+        }
+
+        messages.push({
+          role: 'tool',
+          tool_call_id: tc.id,
+          content: result.output,
+        });
+      }
+    }
+
+    tracer.logRunEnd(maxSteps, 'max_steps');
+    emit({ type: 'done', stepsUsed: maxSteps, reason: 'max_steps' });
+    return { runId: tracer.runId, stepsUsed: maxSteps, finalStatus: 'max_steps' };
+  } catch (err) {
+    tracer.logRunEnd(stepsUsed, 'error');
+    throw err;
+  }
 }

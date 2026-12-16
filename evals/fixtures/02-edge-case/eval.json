@@ -1,0 +1,6 @@
+{
+  "id": "02-edge-case",
+  "title": "Add edge-case guards to parsePositiveInt",
+  "prompt": "Read src/parser.ts and src/parser.test.ts. Add guards so empty strings, whitespace, decimals, and non-positive numbers return null, then verify with `node --test src/parser.test.ts`.",
+  "verifyCommand": "node --test src/parser.test.ts"
+}

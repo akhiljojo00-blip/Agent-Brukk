@@ -4,6 +4,8 @@ import type {
   ProviderId,
   ProvidersResponse,
   SkillSummary,
+  TraceSpan,
+  TraceSummary,
   WorkspaceResponse,
 } from './types';
 
@@ -56,6 +58,18 @@ export async function fetchWorkspace(): Promise<WorkspaceResponse> {
 export async function fetchSkills(): Promise<{ skills: SkillSummary[] }> {
   const res = await fetch('/api/skills');
   return parseJson<{ skills: SkillSummary[] }>(res);
+}
+
+export async function fetchTraces(): Promise<{ traces: TraceSummary[] }> {
+  const res = await fetch('/api/traces');
+  return parseJson<{ traces: TraceSummary[] }>(res);
+}
+
+export async function fetchTraceDetail(
+  runId: string,
+): Promise<{ runId: string; spans: TraceSpan[] }> {
+  const res = await fetch(`/api/traces/${encodeURIComponent(runId)}`);
+  return parseJson<{ runId: string; spans: TraceSpan[] }>(res);
 }
 
 export async function setWorkspacePath(path: string): Promise<WorkspaceResponse> {

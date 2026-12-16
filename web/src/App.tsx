@@ -20,6 +20,8 @@ import {
 import {
   fetchProviders,
   fetchSkills,
+  fetchTraceDetail,
+  fetchTraces,
   fetchWorkspace,
   setWorkspacePath,
   streamAgentRun,
@@ -37,6 +39,8 @@ import type {
   SkillSummary,
   TelemetryEntry,
   TerminalEntry,
+  TraceSpan,
+  TraceSummary,
 } from './types';
 
 type StreamItem =
@@ -92,10 +96,13 @@ export function App() {
   const [terminalLogs, setTerminalLogs] = useState<TerminalEntry[]>([]);
   const [telemetryLogs, setTelemetryLogs] = useState<TelemetryEntry[]>([]);
 
-  // Skills
+  // Skills & Traces
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [activeSkillNames, setActiveSkillNames] = useState<string[]>([]);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [traces, setTraces] = useState<TraceSummary[]>([]);
+  const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
+  const [selectedSpans, setSelectedSpans] = useState<TraceSpan[]>([]);
 
   const loadProviders = useCallback(async () => {
     try {
@@ -131,11 +138,21 @@ export function App() {
     }
   }, []);
 
+  const loadTraces = useCallback(async () => {
+    try {
+      const data = await fetchTraces();
+      setTraces(data.traces);
+    } catch {
+      // Ignore if server offline
+    }
+  }, []);
+
   useEffect(() => {
     void loadProviders();
     void loadWorkspace();
     void loadSkills();
-  }, [loadProviders, loadWorkspace, loadSkills]);
+    void loadTraces();
+  }, [loadProviders, loadWorkspace, loadSkills, loadTraces]);
 
   useEffect(() => {
     streamEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -364,9 +381,10 @@ export function App() {
         abortRef.current = null;
         void loadProviders();
         void loadWorkspace();
+        void loadTraces();
       }
     },
-    [running, streamItems, loadProviders, loadWorkspace],
+    [running, streamItems, loadProviders, loadWorkspace, loadTraces],
   );
 
   const slashMatch = prompt.match(/(?:^|\s)\/([a-z0-9_-]*)$/i);
@@ -1009,37 +1027,125 @@ export function App() {
             )}
 
             {rightTab === 'telemetry' && (
-              telemetryLogs.length === 0 ? (
-                <p className="text-xs text-[#8B949E]">
-                  Router telemetry will appear here as steps execute through{' '}
-                  <code className="text-[#C9D1D9]">SmartModelRouter</code>.
-                </p>
-              ) : (
-                <div className="space-y-2.5">
-                  {telemetryLogs.map((entry) => (
-                    <div
-                      key={entry.id}
-                      className="rounded-md border border-[#242C37] bg-[#0D1014] p-2.5 text-xs"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-mono text-[11px] text-[#E58A3C]">
-                          Step {entry.step}
-                        </span>
-                        <span className="text-[10px] text-[#56606D]">{entry.timestamp}</span>
-                      </div>
-                      <p className="mt-1 truncate font-mono text-[11px] text-[#34D399]">
-                        {entry.providerId}:{entry.modelId}
-                      </p>
-                      {entry.usage && (
-                        <p className="mt-1 font-mono text-[10px] text-[#8B949E]">
-                          tokens: {entry.usage.totalTokens} (in {entry.usage.promptTokens} / out{' '}
-                          {entry.usage.completionTokens})
-                        </p>
-                      )}
+              <div className="space-y-4">
+                <div>
+                  <p className="mb-2 text-[11px] font-medium text-[#8B949E]">
+                    Live Step Telemetry
+                  </p>
+                  {telemetryLogs.length === 0 ? (
+                    <p className="text-xs text-[#56606D]">
+                      No steps in the current session yet.
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {telemetryLogs.map((entry) => (
+                        <div
+                          key={entry.id}
+                          className="rounded-md border border-[#242C37] bg-[#0D1014] p-2.5 text-xs"
+                        >
+                          <div className="flex items-center justify-between">
+                            <span className="font-mono text-[11px] text-[#E58A3C]">
+                              Step {entry.step}
+                            </span>
+                            <span className="text-[10px] text-[#56606D]">{entry.timestamp}</span>
+                          </div>
+                          <p className="mt-1 truncate font-mono text-[11px] text-[#34D399]">
+                            {entry.providerId}:{entry.modelId}
+                          </p>
+                          {entry.usage && (
+                            <p className="mt-1 font-mono text-[10px] text-[#8B949E]">
+                              tokens: {entry.usage.totalTokens} (in {entry.usage.promptTokens} /
+                              out {entry.usage.completionTokens})
+                            </p>
+                          )}
+                        </div>
+                      ))}
                     </div>
-                  ))}
+                  )}
                 </div>
-              )
+
+                <div className="border-t border-[#242C37] pt-3">
+                  <div className="mb-2 flex items-center justify-between">
+                    <p className="text-[11px] font-medium text-[#8B949E]">
+                      Saved JSONL Traces ({traces.length})
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void loadTraces()}
+                      className="rounded p-1 text-[#8B949E] transition hover:bg-[#1A2028] hover:text-[#E6EDF3]"
+                      title="Refresh traces"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                    </button>
+                  </div>
+
+                  {traces.length === 0 ? (
+                    <p className="text-xs text-[#56606D]">No saved traces yet.</p>
+                  ) : (
+                    <div className="space-y-1.5">
+                      {traces.slice(0, 10).map((t) => {
+                        const isSelected = selectedTraceId === t.runId;
+                        return (
+                          <div
+                            key={t.runId}
+                            className="rounded border border-[#242C37] bg-[#0D1014]"
+                          >
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (isSelected) {
+                                  setSelectedTraceId(null);
+                                  setSelectedSpans([]);
+                                  return;
+                                }
+                                setSelectedTraceId(t.runId);
+                                try {
+                                  const detail = await fetchTraceDetail(t.runId);
+                                  setSelectedSpans(detail.spans);
+                                } catch {
+                                  setSelectedSpans([]);
+                                }
+                              }}
+                              className="flex w-full items-center justify-between px-2.5 py-2 text-left text-[11px] transition hover:bg-[#1A2028]/50"
+                            >
+                              <div className="min-w-0">
+                                <p className="truncate font-mono text-[#E6EDF3]">{t.runId}</p>
+                                <p className="text-[10px] text-[#8B949E]">
+                                  {t.mode} · {t.totalSteps} step(s) ·{' '}
+                                  {t.durationMs !== null ? `${t.durationMs}ms` : 'running'}
+                                </p>
+                              </div>
+                              <span
+                                className={`ml-2 shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] ${
+                                  t.finalStatus === 'completed'
+                                    ? 'bg-[#34D399]/15 text-[#34D399]'
+                                    : 'bg-[#FBBF24]/15 text-[#FBBF24]'
+                                }`}
+                              >
+                                {t.finalStatus}
+                              </span>
+                            </button>
+
+                            {isSelected && selectedSpans.length > 0 && (
+                              <div className="space-y-1 border-t border-[#242C37] p-2 font-mono text-[10px]">
+                                {selectedSpans.map((sp, i) => (
+                                  <div key={i} className="truncate text-[#C9D1D9]">
+                                    <span className="text-[#E58A3C]">{sp.type}</span>
+                                    {sp.step !== undefined ? ` s${sp.step}` : ''}
+                                    {sp.modelId ? ` ${sp.providerId}:${sp.modelId}` : ''}
+                                    {sp.name ? ` ${sp.name}` : ''}
+                                    {sp.durationMs !== undefined ? ` (${sp.durationMs}ms)` : ''}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
             )}
           </div>
         </aside>

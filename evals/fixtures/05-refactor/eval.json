@@ -1,0 +1,6 @@
+{
+  "id": "05-refactor",
+  "title": "Refactor duplicated discount calculation",
+  "prompt": "Read src/pricing.ts and src/pricing.test.ts. Refactor the duplicated percentage discount logic in src/pricing.ts into a shared helper without changing behavior, then verify with `node --test src/pricing.test.ts`.",
+  "verifyCommand": "node --test src/pricing.test.ts"
+}

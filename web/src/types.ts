@@ -140,3 +140,30 @@ export interface TelemetryEntry {
   trace: FailoverAttempt[];
   timestamp: string;
 }
+
+export interface TraceSummary {
+  runId: string;
+  mode: AgentMode | 'unknown';
+  workspaceRoot: string;
+  startedAt: string;
+  totalSteps: number;
+  finalStatus: string;
+  durationMs: number | null;
+}
+
+export interface TraceSpan {
+  type: string;
+  timestamp: string;
+  step?: number;
+  providerId?: string;
+  modelId?: string;
+  name?: string;
+  ok?: boolean;
+  durationMs?: number;
+  latencyMs?: number;
+  from?: string;
+  to?: string;
+  statusCode?: number;
+  finalStatus?: string;
+  totalSteps?: number;
+}

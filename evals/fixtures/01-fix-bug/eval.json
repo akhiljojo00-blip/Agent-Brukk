@@ -1,0 +1,6 @@
+{
+  "id": "01-fix-bug",
+  "title": "Fix off-by-one bug in sumRange",
+  "prompt": "Read src/math.ts and src/math.test.ts, fix the bug in sumRange so it is inclusive of end, and verify with `node --test src/math.test.ts`.",
+  "verifyCommand": "node --test src/math.test.ts"
+}

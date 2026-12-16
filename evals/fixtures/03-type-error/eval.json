@@ -1,0 +1,6 @@
+{
+  "id": "03-type-error",
+  "title": "Fix TypeScript type error in formatUser",
+  "prompt": "Read src/formatUser.ts and src/formatUser.test.ts. Fix the TypeScript property/type error in src/formatUser.ts and verify with `npx tsc --noEmit && node --test src/formatUser.test.ts`.",
+  "verifyCommand": "npx tsc --noEmit && node --test src/formatUser.test.ts"
+}
