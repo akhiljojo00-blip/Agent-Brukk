@@ -1,0 +1,213 @@
+import type OpenAI from 'openai';
+import { getProviderCredential } from './keystore.js';
+import {
+  MODEL_CATALOG,
+  type ModelDefinition,
+  type ProviderId,
+  type TaskRole,
+  createOpenAIClient,
+  getHttpStatus,
+  sanitizeErrorMessage,
+} from './providers.js';
+
+const FAILOVER_STATUS_CODES = new Set([429, 402, 503, 401]);
+const TRANSIENT_COOLDOWN_MS = 60_000;
+const AUTH_COOLDOWN_MS = 300_000;
+
+export interface CooldownEntry {
+  key: string;
+  providerId: ProviderId;
+  modelId: string;
+  until: number;
+  statusCode: number;
+  reason: string;
+}
+
+export interface FailoverAttempt {
+  providerId: ProviderId;
+  modelId: string;
+  status: 'success' | 'failed';
+  statusCode?: number;
+  error?: string;
+  latencyMs: number;
+}
+
+export interface RouteCompletionInput {
+  role: TaskRole;
+  requireTools: boolean;
+  messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[];
+  tools?: OpenAI.Chat.Completions.ChatCompletionTool[];
+  temperature?: number;
+  maxTokens?: number;
+}
+
+export interface RouteCompletionOutput {
+  content: string;
+  toolCalls: OpenAI.Chat.Completions.ChatCompletionMessageToolCall[];
+  providerId: ProviderId;
+  modelId: string;
+  displayName: string;
+  usage: {
+    promptTokens: number;
+    completionTokens: number;
+    totalTokens: number;
+  } | null;
+  trace: FailoverAttempt[];
+}
+
+export class SmartModelRouter {
+  private cooldowns = new Map<string, CooldownEntry>();
+
+  private modelKey(providerId: ProviderId, modelId: string): string {
+    return `${providerId}:${modelId}`;
+  }
+
+  private pruneExpiredCooldowns(): void {
+    const now = Date.now();
+    for (const [key, entry] of this.cooldowns.entries()) {
+      if (entry.until <= now) {
+        this.cooldowns.delete(key);
+      }
+    }
+  }
+
+  public putOnCooldown(
+    providerId: ProviderId,
+    modelId: string,
+    statusCode: number,
+    reason: string,
+  ): void {
+    const key = this.modelKey(providerId, modelId);
+    const duration =
+      statusCode === 401 || statusCode === 402 ? AUTH_COOLDOWN_MS : TRANSIENT_COOLDOWN_MS;
+    this.cooldowns.set(key, {
+      key,
+      providerId,
+      modelId,
+      until: Date.now() + duration,
+      statusCode,
+      reason,
+    });
+  }
+
+  public clearProviderCooldowns(providerId: ProviderId): void {
+    for (const [key, entry] of this.cooldowns.entries()) {
+      if (entry.providerId === providerId) {
+        this.cooldowns.delete(key);
+      }
+    }
+  }
+
+  public getCooldowns(): CooldownEntry[] {
+    this.pruneExpiredCooldowns();
+    return Array.from(this.cooldowns.values());
+  }
+
+  public getCandidates(role: TaskRole, requireTools: boolean): ModelDefinition[] {
+    this.pruneExpiredCooldowns();
+
+    return MODEL_CATALOG.filter((model) => {
+      if (!model.roles.includes(role)) return false;
+      if (requireTools && !model.supportsTools) return false;
+
+      const cred = getProviderCredential(model.providerId);
+      if (!cred) return false;
+
+      const key = this.modelKey(model.providerId, model.id);
+      if (this.cooldowns.has(key)) return false;
+
+      return true;
+    }).sort((a, b) => a.priority - b.priority);
+  }
+
+  public async routeCompletion(input: RouteCompletionInput): Promise<RouteCompletionOutput> {
+    const candidates = this.getCandidates(input.role, input.requireTools);
+
+    if (candidates.length === 0) {
+      throw new Error(
+        `No active models available for role="${input.role}"${input.requireTools ? ' with tool-calling support' : ''}. Add and validate at least one provider in Model Settings.`,
+      );
+    }
+
+    const trace: FailoverAttempt[] = [];
+    const basePayload: Omit<OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming, 'model'> = {
+      messages: input.messages,
+      temperature: input.temperature ?? 0.2,
+      max_tokens: input.maxTokens ?? 1024,
+      ...(input.requireTools && input.tools && input.tools.length > 0
+        ? { tools: input.tools, tool_choice: 'auto' as const }
+        : {}),
+    };
+
+    for (const candidate of candidates) {
+      const credential = getProviderCredential(candidate.providerId);
+      if (!credential) continue;
+
+      const client = createOpenAIClient(candidate.providerId, credential);
+      const startedAt = Date.now();
+
+      try {
+        const completion = await client.chat.completions.create({
+          ...basePayload,
+          model: candidate.id,
+        });
+
+        const choice = completion.choices[0];
+        const latencyMs = Date.now() - startedAt;
+
+        trace.push({
+          providerId: candidate.providerId,
+          modelId: candidate.id,
+          status: 'success',
+          latencyMs,
+        });
+
+        return {
+          content: choice?.message?.content ?? '',
+          toolCalls: choice?.message?.tool_calls ?? [],
+          providerId: candidate.providerId,
+          modelId: candidate.id,
+          displayName: candidate.displayName,
+          usage: completion.usage
+            ? {
+                promptTokens: completion.usage.prompt_tokens,
+                completionTokens: completion.usage.completion_tokens,
+                totalTokens: completion.usage.total_tokens,
+              }
+            : null,
+          trace,
+        };
+      } catch (err: unknown) {
+        const latencyMs = Date.now() - startedAt;
+        const statusCode = getHttpStatus(err);
+        const message = sanitizeErrorMessage(err, candidate.providerId === 'ollama' ? undefined : credential);
+
+        trace.push({
+          providerId: candidate.providerId,
+          modelId: candidate.id,
+          status: 'failed',
+          statusCode,
+          error: message,
+          latencyMs,
+        });
+
+        if (statusCode !== undefined && FAILOVER_STATUS_CODES.has(statusCode)) {
+          this.putOnCooldown(candidate.providerId, candidate.id, statusCode, message);
+          continue;
+        }
+
+        // For non-failover errors (e.g. network timeout or model not found on local Ollama),
+        // also try the next candidate if one exists, putting it on short cooldown.
+        this.putOnCooldown(candidate.providerId, candidate.id, statusCode ?? 500, message);
+      }
+    }
+
+    const summary = trace
+      .map((t) => `${t.providerId}:${t.modelId} (${t.statusCode ?? 'ERR'}: ${t.error})`)
+      .join(' -> ');
+
+    throw new Error(`All candidate models failed. Trace: ${summary}`);
+  }
+}
+
+export const smartRouter = new SmartModelRouter();

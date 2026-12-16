@@ -1,0 +1,13 @@
+{
+  "name": "forge-agent",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first full-stack AI coding agent",
+  "scripts": {
+    "dev:server": "npm --prefix server run dev",
+    "dev:web": "npm --prefix web run dev",
+    "build:server": "npm --prefix server run build",
+    "build:web": "npm --prefix web run build",
+    "typecheck": "npm --prefix server run typecheck && npm --prefix web run typecheck"
+  }
+}
