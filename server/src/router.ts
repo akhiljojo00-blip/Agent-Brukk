@@ -12,6 +12,7 @@ import {
 
 const FAILOVER_STATUS_CODES = new Set([429, 402, 503, 401, 404, 400, 410]);
 const DEFAULT_TRANSIENT_COOLDOWN_MS = 25_000;
+const RATE_LIMIT_COOLDOWN_MS = 300_000;
 const AUTH_COOLDOWN_MS = 300_000;
 const MAX_WAIT_CYCLE_MS = 40_000;
 const MAX_WAIT_CYCLES = 2;
@@ -50,6 +51,7 @@ export interface RouteCompletionInput {
   tools?: OpenAI.Chat.Completions.ChatCompletionTool[];
   temperature?: number;
   maxTokens?: number;
+  preferredModelKey?: string;
   signal?: AbortSignal;
   onWait?: (info: { waitMs: number; cycle: number; reason: string }) => void;
 }
@@ -77,6 +79,10 @@ function parseRetryDelayMs(err: unknown, message: string, statusCode?: number): 
     statusCode === 410
   ) {
     return AUTH_COOLDOWN_MS;
+  }
+
+  if (statusCode === 429) {
+    return RATE_LIMIT_COOLDOWN_MS;
   }
 
   // Check retry-after header if present on SDK error
@@ -183,7 +189,11 @@ export class SmartModelRouter {
     return Array.from(this.cooldowns.values());
   }
 
-  public getCandidates(role: TaskRole, requireTools: boolean): ModelDefinition[] {
+  public getCandidates(
+    role: TaskRole,
+    requireTools: boolean,
+    preferredModelKey?: string,
+  ): ModelDefinition[] {
     this.pruneExpiredCooldowns();
 
     return MODEL_CATALOG.filter((model) => {
@@ -198,6 +208,11 @@ export class SmartModelRouter {
 
       return true;
     }).sort((a, b) => {
+      if (preferredModelKey) {
+        const aPref = this.modelKey(a.providerId, a.id) === preferredModelKey ? 0 : 1;
+        const bPref = this.modelKey(b.providerId, b.id) === preferredModelKey ? 0 : 1;
+        if (aPref !== bPref) return aPref - bPref;
+      }
       const pDiff =
         (PROVIDER_PRIORITY[a.providerId] ?? 99) - (PROVIDER_PRIORITY[b.providerId] ?? 99);
       if (pDiff !== 0) return pDiff;
@@ -245,7 +260,11 @@ export class SmartModelRouter {
         throw err;
       }
 
-      const candidates = this.getCandidates(input.role, input.requireTools);
+      const candidates = this.getCandidates(
+        input.role,
+        input.requireTools,
+        input.preferredModelKey,
+      );
 
       if (candidates.length === 0) {
         const shortestWait = this.findShortestTransientWaitMs(input.role, input.requireTools);

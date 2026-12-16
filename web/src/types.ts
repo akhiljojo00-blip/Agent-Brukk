@@ -120,7 +120,14 @@ export type AgentEvent =
     }
   | { type: 'message'; content: string; providerId: ProviderId; modelId: string }
   | { type: 'error'; error: string }
-  | { type: 'done'; stepsUsed: number; reason: 'completed' | 'max_steps' | 'aborted' };
+  | {
+      type: 'done';
+      stepsUsed: number;
+      reason: 'completed' | 'max_steps' | 'aborted';
+      mode?: AgentMode;
+      filesModified?: number;
+      verificationPassed?: boolean | null;
+    };
 
 export interface TerminalEntry {
   id: string;

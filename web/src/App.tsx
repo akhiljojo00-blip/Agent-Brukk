@@ -67,6 +67,14 @@ type StreamItem =
       references: string[];
     }
   | { id: string; kind: 'assistant'; content: string; providerId: string; modelId: string }
+  | {
+      id: string;
+      kind: 'build_summary';
+      filesModified: number;
+      verificationPassed: boolean | null;
+      reason: 'completed' | 'max_steps' | 'aborted';
+      stepsUsed: number;
+    }
   | { id: string; kind: 'failover'; message: string }
   | { id: string; kind: 'error'; error: string };
 
@@ -245,17 +253,7 @@ export function App() {
                 break;
 
               case 'router_failover': {
-                const failed = event.attempts
-                  .map((a) => `${a.providerId}:${a.modelId} (${a.statusCode ?? 'ERR'})`)
-                  .join(', ');
-                setStreamItems((prev) => [
-                  ...prev,
-                  {
-                    id: crypto.randomUUID(),
-                    kind: 'failover',
-                    message: `Step ${event.step}: Failover triggered from ${failed}`,
-                  },
-                ]);
+                // Failover notices are kept in Router Telemetry tab to keep the chat stream clean
                 break;
               }
 
@@ -400,6 +398,19 @@ export function App() {
 
               case 'done':
                 setThinkingLabel(null);
+                if ((event.mode ?? targetMode) === 'build') {
+                  setStreamItems((prev) => [
+                    ...prev,
+                    {
+                      id: crypto.randomUUID(),
+                      kind: 'build_summary',
+                      filesModified: event.filesModified ?? 0,
+                      verificationPassed: event.verificationPassed ?? null,
+                      reason: event.reason,
+                      stepsUsed: event.stepsUsed,
+                    },
+                  ]);
+                }
                 break;
             }
           },
@@ -834,6 +845,46 @@ export function App() {
                         className="rounded border border-[#F87171]/40 bg-[#F87171]/10 px-3.5 py-2.5 text-xs text-[#F87171]"
                       >
                         {item.error}
+                      </div>
+                    );
+                  }
+
+                  if (item.kind === 'build_summary') {
+                    const ok =
+                      item.reason === 'completed' &&
+                      (item.verificationPassed === true ||
+                        (item.verificationPassed === null && item.filesModified === 0));
+                    const fileLabel = `${item.filesModified} ${
+                      item.filesModified === 1 ? 'file' : 'files'
+                    } modified`;
+                    const statusText = ok
+                      ? item.verificationPassed === true
+                        ? `Build Completed — ${fileLabel}, verification passed`
+                        : `Build Completed — ${fileLabel}`
+                      : item.verificationPassed === false
+                        ? `Build Incomplete — ${fileLabel}, verification failed`
+                        : `Build Incomplete — ${fileLabel} (${item.reason})`;
+
+                    return (
+                      <div
+                        key={item.id}
+                        className={`flex items-center justify-between rounded-md border px-3.5 py-2.5 text-xs font-medium ${
+                          ok
+                            ? 'border-[#34D399]/50 bg-[#34D399]/10 text-[#34D399]'
+                            : 'border-[#F87171]/50 bg-[#F87171]/10 text-[#F87171]'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2">
+                          {ok ? (
+                            <CheckCircle2 className="h-4 w-4 shrink-0" />
+                          ) : (
+                            <AlertCircle className="h-4 w-4 shrink-0" />
+                          )}
+                          {statusText}
+                        </span>
+                        <span className="font-mono text-[11px] opacity-80">
+                          {item.stepsUsed} steps
+                        </span>
                       </div>
                     );
                   }

@@ -81,7 +81,14 @@ export type AgentEvent =
       modelId: string;
     }
   | { type: 'error'; error: string }
-  | { type: 'done'; stepsUsed: number; reason: 'completed' | 'max_steps' | 'aborted' };
+  | {
+      type: 'done';
+      stepsUsed: number;
+      reason: 'completed' | 'max_steps' | 'aborted';
+      mode: AgentMode;
+      filesModified: number;
+      verificationPassed: boolean | null;
+    };
 
 export interface ChatTurnInput {
   role: 'user' | 'assistant';
@@ -165,8 +172,14 @@ function compactMessages(
 function buildSystemPrompt(mode: AgentMode, skills: SkillSummary[]): string {
   const root = getWorkspaceRoot();
   const base = [
-    `You are Forge Agent, a local-first AI coding assistant operating on workspace: ${root}`,
+    `You are Agent Brukk, a local-first AI coding assistant operating on workspace: ${root}`,
+    `OS: ${process.platform}`,
     'Never fabricate file contents or command results. Always inspect relevant files before proposing or making edits.',
+    ...(process.platform === 'win32'
+      ? [
+          'Shell environment is Windows: use Windows-compatible commands (e.g. dir, type, findstr, node, npm) and NEVER use POSIX-only utilities like tail, head, grep, cat, ls, or rm -rf.',
+        ]
+      : []),
     ...loadProjectContextSummary(),
   ];
 
@@ -268,13 +281,23 @@ export async function runAgentLoop(
   let stepsUsed = 0;
   let hasUnverifiedEdits = false;
   let verificationNudged = false;
+  let stickyModelKey: string | undefined;
+  const modifiedFiles = new Set<string>();
+  let verificationPassed: boolean | null = null;
 
   try {
     for (let step = 1; step <= maxSteps; step++) {
       stepsUsed = step;
       if (input.signal?.aborted) {
         tracer.logRunEnd(step - 1, 'aborted');
-        emit({ type: 'done', stepsUsed: step - 1, reason: 'aborted' });
+        emit({
+          type: 'done',
+          stepsUsed: step - 1,
+          reason: 'aborted',
+          mode: input.mode,
+          filesModified: modifiedFiles.size,
+          verificationPassed,
+        });
         return { runId: tracer.runId, stepsUsed: step - 1, finalStatus: 'aborted' };
       }
 
@@ -287,6 +310,7 @@ export async function runAgentLoop(
         tools,
         temperature: input.mode === 'plan' ? 0.2 : 0.1,
         maxTokens: 4096,
+        preferredModelKey: stickyModelKey,
         signal: input.signal,
         onWait: (info) => {
           emit({
@@ -298,6 +322,8 @@ export async function runAgentLoop(
           });
         },
       });
+
+      stickyModelKey = `${completion.providerId}:${completion.modelId}`;
 
       const successAttempt = completion.trace.find((t) => t.status === 'success');
       tracer.logLlmRequest({
@@ -359,7 +385,14 @@ export async function runAgentLoop(
           modelId: completion.modelId,
         });
         tracer.logRunEnd(step, 'completed');
-        emit({ type: 'done', stepsUsed: step, reason: 'completed' });
+        emit({
+          type: 'done',
+          stepsUsed: step,
+          reason: 'completed',
+          mode: input.mode,
+          filesModified: modifiedFiles.size,
+          verificationPassed,
+        });
         return { runId: tracer.runId, stepsUsed: step, finalStatus: 'completed' };
       }
 
@@ -372,7 +405,14 @@ export async function runAgentLoop(
       for (const tc of completion.toolCalls) {
         if (input.signal?.aborted) {
           tracer.logRunEnd(step, 'aborted');
-          emit({ type: 'done', stepsUsed: step, reason: 'aborted' });
+          emit({
+            type: 'done',
+            stepsUsed: step,
+            reason: 'aborted',
+            mode: input.mode,
+            filesModified: modifiedFiles.size,
+            verificationPassed,
+          });
           return { runId: tracer.runId, stepsUsed: step, finalStatus: 'aborted' };
         }
 
@@ -429,15 +469,18 @@ export async function runAgentLoop(
         if (result.diff) {
           hasUnverifiedEdits = true;
           verificationNudged = false;
+          modifiedFiles.add(result.diff.path);
           emit({ type: 'diff_applied', path: result.diff.path, preview: result.diff.preview });
         }
         if (result.deletedPath) {
           hasUnverifiedEdits = true;
           verificationNudged = false;
+          modifiedFiles.add(result.deletedPath);
           emit({ type: 'file_deleted', path: result.deletedPath });
         }
         if (result.terminal) {
           hasUnverifiedEdits = false;
+          verificationPassed = !result.terminal.timedOut && result.terminal.exitCode === 0;
           emit({ type: 'terminal_output', ...result.terminal });
         }
 
@@ -450,7 +493,14 @@ export async function runAgentLoop(
     }
 
     tracer.logRunEnd(maxSteps, 'max_steps');
-    emit({ type: 'done', stepsUsed: maxSteps, reason: 'max_steps' });
+    emit({
+      type: 'done',
+      stepsUsed: maxSteps,
+      reason: 'max_steps',
+      mode: input.mode,
+      filesModified: modifiedFiles.size,
+      verificationPassed,
+    });
     return { runId: tracer.runId, stepsUsed: maxSteps, finalStatus: 'max_steps' };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : 'Agent loop error';
