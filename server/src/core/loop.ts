@@ -10,6 +10,7 @@ import {
   getOpenAIToolsForMode,
 } from '../tools/registry.js';
 import { RunTracer } from '../telemetry/tracer.js';
+import { CheckpointRecorder } from './checkpointStore.js';
 import {
   type SkillSource,
   type SkillSummary,
@@ -80,6 +81,12 @@ export type AgentEvent =
       providerId: ProviderId;
       modelId: string;
     }
+  | {
+      type: 'approval_required';
+      approvalId: string;
+      command: string;
+      cwd: string;
+    }
   | { type: 'error'; error: string }
   | {
       type: 'done';
@@ -88,6 +95,7 @@ export type AgentEvent =
       mode: AgentMode;
       filesModified: number;
       verificationPassed: boolean | null;
+      checkpointId?: string;
     };
 
 export interface ChatTurnInput {
@@ -101,6 +109,7 @@ export interface RunAgentLoopInput {
   maxSteps?: number;
   history?: ChatTurnInput[];
   signal?: AbortSignal;
+  autoApproveCommands?: boolean;
 }
 
 function loadProjectContextSummary(): string[] {
@@ -235,6 +244,8 @@ export async function runAgentLoop(
   const availableSkills = discoverSkills();
   const slashSkills = extractSlashSkills(input.prompt, availableSkills);
   const tracer = new RunTracer(input.mode, getWorkspaceRoot());
+  const checkpoint =
+    input.mode === 'build' ? new CheckpointRecorder(getWorkspaceRoot()) : undefined;
 
   const preloadedSkillMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [];
   for (const s of slashSkills) {
@@ -297,6 +308,7 @@ export async function runAgentLoop(
           mode: input.mode,
           filesModified: modifiedFiles.size,
           verificationPassed,
+          ...(checkpoint?.hasChanges ? { checkpointId: checkpoint.id } : {}),
         });
         return { runId: tracer.runId, stepsUsed: step - 1, finalStatus: 'aborted' };
       }
@@ -392,6 +404,7 @@ export async function runAgentLoop(
           mode: input.mode,
           filesModified: modifiedFiles.size,
           verificationPassed,
+          ...(checkpoint?.hasChanges ? { checkpointId: checkpoint.id } : {}),
         });
         return { runId: tracer.runId, stepsUsed: step, finalStatus: 'completed' };
       }
@@ -412,6 +425,7 @@ export async function runAgentLoop(
             mode: input.mode,
             filesModified: modifiedFiles.size,
             verificationPassed,
+            ...(checkpoint?.hasChanges ? { checkpointId: checkpoint.id } : {}),
           });
           return { runId: tracer.runId, stepsUsed: step, finalStatus: 'aborted' };
         }
@@ -426,12 +440,19 @@ export async function runAgentLoop(
         });
 
         const toolStart = Date.now();
-        const result = await executeModeGatedTool(
-          input.mode,
-          tc.function.name,
-          args,
-          input.signal,
-        );
+        const result = await executeModeGatedTool(input.mode, tc.function.name, args, {
+          signal: input.signal,
+          checkpoint,
+          autoApproveCommands: input.autoApproveCommands,
+          onApprovalRequired: (info) => {
+            emit({
+              type: 'approval_required',
+              approvalId: info.approvalId,
+              command: info.command,
+              cwd: info.cwd,
+            });
+          },
+        });
         tracer.logToolCall({
           step,
           name: tc.function.name,
@@ -500,6 +521,7 @@ export async function runAgentLoop(
       mode: input.mode,
       filesModified: modifiedFiles.size,
       verificationPassed,
+      ...(checkpoint?.hasChanges ? { checkpointId: checkpoint.id } : {}),
     });
     return { runId: tracer.runId, stepsUsed: maxSteps, finalStatus: 'max_steps' };
   } catch (err) {

@@ -5,7 +5,15 @@ import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express from 'express';
 import { z } from 'zod';
+import { resolveCommandApproval } from './core/approvalGate.js';
+import { revertCheckpoint } from './core/checkpointStore.js';
 import { runAgentLoop } from './core/loop.js';
+import {
+  deleteSessionById,
+  getSessionById,
+  listSessions,
+  saveSession,
+} from './core/sessionStore.js';
 import { discoverSkills } from './core/skills.js';
 import {
   GuardrailError,
@@ -96,6 +104,26 @@ const WorkspaceSchema = z.object({
   path: z.string().trim().min(1, 'Workspace path is required').max(1024),
 });
 
+const SaveSessionSchema = z.object({
+  id: z.string().trim().min(4).max(80).optional(),
+  title: z.string().trim().min(1).max(120),
+  workspacePath: z.string().trim().min(1).max(1024),
+  messages: z
+    .array(
+      z.object({
+        role: z.enum(['user', 'assistant']),
+        content: z.string().max(32000),
+      }),
+    )
+    .max(50),
+  streamItems: z.array(z.unknown()).max(250),
+});
+
+const ApproveCommandSchema = z.object({
+  approvalId: z.string().trim().min(4).max(80),
+  approved: z.boolean(),
+});
+
 const AgentRunSchema = z.object({
   prompt: z.string().trim().min(1, 'Prompt is required').max(32000),
   mode: z.enum(['plan', 'build']).default('plan'),
@@ -173,6 +201,81 @@ app.get('/api/traces/:runId', (req, res) => {
   } catch (err: unknown) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid runId' });
   }
+});
+
+app.get('/api/sessions', (req, res) => {
+  const workspace =
+    typeof req.query.workspace === 'string' && req.query.workspace.trim()
+      ? req.query.workspace.trim()
+      : undefined;
+  res.json({ sessions: listSessions(workspace) });
+});
+
+app.get('/api/sessions/:id', (req, res) => {
+  try {
+    const session = getSessionById(req.params.id);
+    if (!session) {
+      res.status(404).json({ error: `Session "${req.params.id}" not found.` });
+      return;
+    }
+    res.json({ session });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid session id' });
+  }
+});
+
+app.post('/api/sessions', (req, res) => {
+  const parsed = SaveSessionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid session payload' });
+    return;
+  }
+  try {
+    const session = saveSession(parsed.data);
+    res.json({ session });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to save session' });
+  }
+});
+
+app.delete('/api/sessions/:id', (req, res) => {
+  try {
+    const deleted = deleteSessionById(req.params.id);
+    if (!deleted) {
+      res.status(404).json({ error: `Session "${req.params.id}" not found.` });
+      return;
+    }
+    res.json({ deleted: true, id: req.params.id });
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid session id' });
+  }
+});
+
+app.post('/api/checkpoints/:id/revert', (req, res) => {
+  try {
+    const result = revertCheckpoint(req.params.id);
+    res.json({
+      ...result,
+      tree: listWorkspaceTree(3),
+    });
+  } catch (err: unknown) {
+    const status = err instanceof GuardrailError ? 400 : 404;
+    res.status(status).json({ error: err instanceof Error ? err.message : 'Failed to revert checkpoint' });
+  }
+});
+
+app.post('/api/agent/approve', (req, res) => {
+  const parsed = ApproveCommandSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.issues[0]?.message ?? 'Invalid approval payload' });
+    return;
+  }
+  const resolved = resolveCommandApproval(parsed.data.approvalId, parsed.data.approved);
+  if (!resolved) {
+    res.status(404).json({ error: 'Approval request not found or already resolved.' });
+    return;
+  }
+  res.json({ ok: true, approvalId: parsed.data.approvalId, approved: parsed.data.approved });
 });
 
 app.post('/api/agent/run', async (req, res) => {

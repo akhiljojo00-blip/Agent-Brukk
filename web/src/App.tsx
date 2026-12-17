@@ -3,6 +3,7 @@ import {
   Activity,
   AlertCircle,
   BookOpen,
+  Check,
   CheckCircle2,
   FileText,
   Flame,
@@ -10,20 +11,29 @@ import {
   KeyRound,
   Loader2,
   MessageSquare,
+  Plus,
   RefreshCw,
+  RotateCcw,
   Send,
   Shield,
+  ShieldAlert,
   Sparkles,
   Square,
   Terminal,
   Wrench,
+  X,
 } from 'lucide-react';
 import {
+  approveCommandApi,
   fetchProviders,
+  fetchSessionById,
+  fetchSessions,
   fetchSkills,
   fetchTraceDetail,
   fetchTraces,
   fetchWorkspace,
+  revertCheckpointApi,
+  saveSessionApi,
   setUnauthorizedHandler,
   setWorkspacePath,
   streamAgentRun,
@@ -38,6 +48,7 @@ import type {
   FileTreeNode,
   ProviderInfo,
   SavedPlan,
+  SessionSummary,
   SkillSource,
   SkillSummary,
   TelemetryEntry,
@@ -69,11 +80,21 @@ type StreamItem =
   | { id: string; kind: 'assistant'; content: string; providerId: string; modelId: string }
   | {
       id: string;
+      kind: 'approval';
+      approvalId: string;
+      command: string;
+      cwd: string;
+      status: 'pending' | 'approved' | 'denied';
+    }
+  | {
+      id: string;
       kind: 'build_summary';
       filesModified: number;
       verificationPassed: boolean | null;
       reason: 'completed' | 'max_steps' | 'aborted';
       stepsUsed: number;
+      checkpointId?: string;
+      reverted?: boolean;
     }
   | { id: string; kind: 'failover'; message: string }
   | { id: string; kind: 'error'; error: string };
@@ -110,6 +131,12 @@ export function App() {
   const [terminalLogs, setTerminalLogs] = useState<TerminalEntry[]>([]);
   const [telemetryLogs, setTelemetryLogs] = useState<TelemetryEntry[]>([]);
 
+  // Sessions
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
+  const streamItemsRef = useRef<StreamItem[]>([]);
+  const [revertingCheckpointId, setRevertingCheckpointId] = useState<string | null>(null);
+
   // Skills & Traces
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [activeSkillNames, setActiveSkillNames] = useState<string[]>([]);
@@ -130,7 +157,22 @@ export function App() {
     }
   }, []);
 
-  const loadWorkspace = useCallback(async () => {
+  const loadSessionsForWorkspace = useCallback(async (wsRoot: string, restoreLatest: boolean) => {
+    if (!wsRoot) return;
+    try {
+      const data = await fetchSessions(wsRoot);
+      setSessions(data.sessions);
+      if (restoreLatest && data.sessions.length > 0) {
+        const latest = await fetchSessionById(data.sessions[0].id);
+        setCurrentSessionId(latest.session.id);
+        setStreamItems(latest.session.streamItems as StreamItem[]);
+      }
+    } catch {
+      // Ignore if offline or auth required
+    }
+  }, []);
+
+  const loadWorkspace = useCallback(async (restoreLatestSession = false) => {
     try {
       const ws = await fetchWorkspace();
       setWorkspaceRoot(ws.root);
@@ -138,10 +180,13 @@ export function App() {
       setWorkspaceTree(ws.tree);
       if (ws.plan) setActivePlan(ws.plan);
       setWorkspaceError(null);
+      if (restoreLatestSession) {
+        await loadSessionsForWorkspace(ws.root, true);
+      }
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Failed to load workspace');
     }
-  }, []);
+  }, [loadSessionsForWorkspace]);
 
   const loadSkills = useCallback(async () => {
     try {
@@ -164,13 +209,14 @@ export function App() {
   useEffect(() => {
     setUnauthorizedHandler(() => setUnlockOpen(true));
     void loadProviders();
-    void loadWorkspace();
+    void loadWorkspace(true);
     void loadSkills();
     void loadTraces();
     return () => setUnauthorizedHandler(null);
   }, [loadProviders, loadWorkspace, loadSkills, loadTraces]);
 
   useEffect(() => {
+    streamItemsRef.current = streamItems;
     streamEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [streamItems, thinkingLabel]);
 
@@ -189,12 +235,14 @@ export function App() {
       setWorkspaceTree(ws.tree);
       setActivePlan(ws.plan);
       setStreamItems([]);
+      setCurrentSessionId(null);
       setTerminalLogs([]);
       setTelemetryLogs([]);
       setActiveSkillNames([]);
       setSelectedTraceId(null);
       setSelectedSpans([]);
       await loadSkills();
+      await loadSessionsForWorkspace(ws.root, true);
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Invalid workspace path');
     } finally {
@@ -396,6 +444,21 @@ export function App() {
                 ]);
                 break;
 
+              case 'approval_required':
+                setThinkingLabel('Waiting for command approval...');
+                setStreamItems((prev) => [
+                  ...prev,
+                  {
+                    id: crypto.randomUUID(),
+                    kind: 'approval',
+                    approvalId: event.approvalId,
+                    command: event.command,
+                    cwd: event.cwd,
+                    status: 'pending',
+                  },
+                ]);
+                break;
+
               case 'done':
                 setThinkingLabel(null);
                 if ((event.mode ?? targetMode) === 'build') {
@@ -408,6 +471,7 @@ export function App() {
                       verificationPassed: event.verificationPassed ?? null,
                       reason: event.reason,
                       stepsUsed: event.stepsUsed,
+                      checkpointId: event.checkpointId,
                     },
                   ]);
                 }
@@ -431,12 +495,42 @@ export function App() {
         setRunning(false);
         setThinkingLabel(null);
         abortRef.current = null;
+        if (workspaceRoot) {
+          const latestItems = streamItemsRef.current;
+          const msgs = latestItems
+            .filter(
+              (item): item is Extract<StreamItem, { kind: 'user' | 'assistant' }> =>
+                item.kind === 'user' || item.kind === 'assistant',
+            )
+            .map((item) => ({
+              role: item.kind === 'user' ? ('user' as const) : ('assistant' as const),
+              content: item.content,
+            }));
+          const firstUser = latestItems.find((i) => i.kind === 'user');
+          const title =
+            firstUser && firstUser.kind === 'user'
+              ? firstUser.content.slice(0, 60)
+              : 'Session';
+          try {
+            const saved = await saveSessionApi({
+              id: currentSessionId ?? undefined,
+              title,
+              workspacePath: workspaceRoot,
+              messages: msgs,
+              streamItems: latestItems,
+            });
+            setCurrentSessionId(saved.session.id);
+            await loadSessionsForWorkspace(workspaceRoot, false);
+          } catch {
+            // Ignore session save error
+          }
+        }
         void loadProviders();
         void loadWorkspace();
         void loadTraces();
       }
     },
-    [running, streamItems, loadProviders, loadWorkspace, loadTraces],
+    [running, streamItems, workspaceRoot, currentSessionId, loadSessionsForWorkspace, loadProviders, loadWorkspace, loadTraces],
   );
 
   const slashMatch = prompt.match(/(?:^|\s)\/([a-z0-9_-]*)$/i);
@@ -507,7 +601,52 @@ export function App() {
           </span>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
+          {sessions.length > 0 && (
+            <select
+              aria-label="Session history"
+              disabled={running}
+              value={currentSessionId ?? ''}
+              onChange={async (e) => {
+                const id = e.target.value;
+                if (!id) return;
+                try {
+                  const res = await fetchSessionById(id);
+                  setCurrentSessionId(res.session.id);
+                  setStreamItems(res.session.streamItems as StreamItem[]);
+                } catch {
+                  // Ignore load error
+                }
+              }}
+              className="hidden max-w-44 truncate rounded-md border border-[#242C37] bg-[#0D1014] px-2 py-1 text-xs text-[#C9D1D9] focus:border-[#E58A3C] focus:outline-none sm:block"
+            >
+              <option value="" disabled>
+                Sessions ({sessions.length})
+              </option>
+              {sessions.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.title}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <button
+            type="button"
+            disabled={running}
+            onClick={() => {
+              setCurrentSessionId(null);
+              setStreamItems([]);
+              setTerminalLogs([]);
+              setTelemetryLogs([]);
+            }}
+            className="inline-flex items-center gap-1 rounded-md border border-[#242C37] bg-[#1A2028] px-2.5 py-1.5 text-xs font-medium text-[#C9D1D9] transition hover:border-[#E58A3C]/60 hover:text-[#E58A3C] disabled:opacity-50"
+            title="Start a new chat session"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">New Chat</span>
+          </button>
+
           <div className="hidden items-center gap-1.5 rounded-md border border-[#242C37] bg-[#0D1014] px-2.5 py-1 text-xs text-[#8B949E] md:flex">
             <span
               className={`h-2 w-2 rounded-full ${
@@ -849,6 +988,77 @@ export function App() {
                     );
                   }
 
+                  if (item.kind === 'approval') {
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded-md border border-[#E58A3C]/50 bg-[#13171D] p-3.5 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="flex items-center gap-1.5 font-medium text-[#E58A3C]">
+                            <ShieldAlert className="h-4 w-4 shrink-0" />
+                            Command Approval Required
+                          </span>
+                          <span
+                            className={`rounded px-2 py-0.5 font-mono text-[10px] ${
+                              item.status === 'pending'
+                                ? 'bg-[#E58A3C]/15 text-[#E58A3C]'
+                                : item.status === 'approved'
+                                  ? 'bg-[#34D399]/15 text-[#34D399]'
+                                  : 'bg-[#F87171]/15 text-[#F87171]'
+                            }`}
+                          >
+                            {item.status}
+                          </span>
+                        </div>
+                        <pre className="mt-2 overflow-x-auto rounded border border-[#242C37] bg-[#0D1014] p-2 font-mono text-[11px] text-[#E6EDF3]">
+                          $ {item.command}
+                        </pre>
+                        <p className="mt-1 truncate font-mono text-[10px] text-[#8B949E]">
+                          cwd: {item.cwd}
+                        </p>
+                        {item.status === 'pending' && (
+                          <div className="mt-3 flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setStreamItems((prev) =>
+                                  prev.map((s) =>
+                                    s.id === item.id && s.kind === 'approval'
+                                      ? { ...s, status: 'approved' }
+                                      : s,
+                                  ),
+                                );
+                                await approveCommandApi(item.approvalId, true);
+                              }}
+                              className="inline-flex items-center gap-1 rounded bg-[#34D399] px-3 py-1 text-xs font-semibold text-[#0D1014] transition hover:bg-[#4ADE80]"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                              Allow
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setStreamItems((prev) =>
+                                  prev.map((s) =>
+                                    s.id === item.id && s.kind === 'approval'
+                                      ? { ...s, status: 'denied' }
+                                      : s,
+                                  ),
+                                );
+                                await approveCommandApi(item.approvalId, false);
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-[#F87171]/50 bg-[#F87171]/10 px-3 py-1 text-xs font-semibold text-[#F87171] transition hover:bg-[#F87171]/20"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                              Deny
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+
                   if (item.kind === 'build_summary') {
                     const ok =
                       item.reason === 'completed' &&
@@ -868,7 +1078,7 @@ export function App() {
                     return (
                       <div
                         key={item.id}
-                        className={`flex items-center justify-between rounded-md border px-3.5 py-2.5 text-xs font-medium ${
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-3.5 py-2.5 text-xs font-medium ${
                           ok
                             ? 'border-[#34D399]/50 bg-[#34D399]/10 text-[#34D399]'
                             : 'border-[#F87171]/50 bg-[#F87171]/10 text-[#F87171]'
@@ -882,9 +1092,45 @@ export function App() {
                           )}
                           {statusText}
                         </span>
-                        <span className="font-mono text-[11px] opacity-80">
-                          {item.stepsUsed} steps
-                        </span>
+                        <div className="flex items-center gap-2">
+                          {item.checkpointId &&
+                            (item.reverted ? (
+                              <span className="rounded bg-[#13171D] px-2 py-0.5 font-mono text-[10px] text-[#8B949E]">
+                                Reverted
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={running || revertingCheckpointId === item.checkpointId}
+                                onClick={async () => {
+                                  if (!item.checkpointId) return;
+                                  setRevertingCheckpointId(item.checkpointId);
+                                  try {
+                                    const res = await revertCheckpointApi(item.checkpointId);
+                                    setWorkspaceTree(res.tree);
+                                    setStreamItems((prev) =>
+                                      prev.map((s) =>
+                                        s.id === item.id && s.kind === 'build_summary'
+                                          ? { ...s, reverted: true }
+                                          : s,
+                                      ),
+                                    );
+                                  } finally {
+                                    setRevertingCheckpointId(null);
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 rounded border border-[#242C37] bg-[#13171D] px-2.5 py-1 text-[11px] font-medium text-[#E6EDF3] transition hover:border-[#E58A3C] hover:text-[#E58A3C] disabled:opacity-50"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                {revertingCheckpointId === item.checkpointId
+                                  ? 'Reverting...'
+                                  : 'Revert Changes'}
+                              </button>
+                            ))}
+                          <span className="font-mono text-[11px] opacity-80">
+                            {item.stepsUsed} steps
+                          </span>
+                        </div>
                       </div>
                     );
                   }

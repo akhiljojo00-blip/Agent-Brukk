@@ -73,6 +73,7 @@ async function evaluateFixture(fixtureDir: string, spec: EvalSpec): Promise<Eval
           prompt: spec.prompt,
           mode: 'build',
           maxSteps: 12,
+          autoApproveCommands: true,
         },
         (event: AgentEvent) => {
           if (event.type === 'tool_call') {

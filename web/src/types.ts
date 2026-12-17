@@ -103,6 +103,7 @@ export type AgentEvent =
   | { type: 'plan_ready'; plan: SavedPlan }
   | { type: 'diff_applied'; path: string; preview: string }
   | { type: 'file_deleted'; path: string }
+  | { type: 'approval_required'; approvalId: string; command: string; cwd: string }
   | {
       type: 'terminal_output';
       command: string;
@@ -127,6 +128,7 @@ export type AgentEvent =
       mode?: AgentMode;
       filesModified?: number;
       verificationPassed?: boolean | null;
+      checkpointId?: string;
     };
 
 export interface TerminalEntry {
@@ -158,6 +160,23 @@ export interface TraceSummary {
   totalSteps: number;
   finalStatus: string;
   durationMs: number | null;
+}
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+  workspacePath: string;
+  updatedAt: string;
+  messageCount: number;
+}
+
+export interface StoredSession {
+  id: string;
+  title: string;
+  workspacePath: string;
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  streamItems: unknown[];
+  updatedAt: string;
 }
 
 export interface TraceSpan {

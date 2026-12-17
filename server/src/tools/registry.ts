@@ -1,6 +1,13 @@
 import type OpenAI from 'openai';
 import { z } from 'zod';
+import {
+  createApprovalId,
+  isAutoApprovedCommand,
+  waitForCommandApproval,
+} from '../core/approvalGate.js';
+import type { CheckpointRecorder } from '../core/checkpointStore.js';
 import { type LoadedSkill, loadSkill } from '../core/skills.js';
+import { getWorkspaceRoot, resolveSafePath } from '../guardrails/workspace.js';
 import type { SavedPlan } from './planStore.js';
 import {
   ListDirSchema,
@@ -236,12 +243,23 @@ export interface ToolExecutionResult {
   };
 }
 
+export interface ToolExecutionContext {
+  signal?: AbortSignal;
+  checkpoint?: CheckpointRecorder;
+  autoApproveCommands?: boolean;
+  onApprovalRequired?: (info: { approvalId: string; command: string; cwd: string }) => void;
+}
+
 export async function executeModeGatedTool(
   mode: AgentMode,
   name: string,
   rawArgs: unknown,
-  signal?: AbortSignal,
+  contextOrSignal?: AbortSignal | ToolExecutionContext,
 ): Promise<ToolExecutionResult> {
+  const context: ToolExecutionContext =
+    contextOrSignal && 'aborted' in contextOrSignal
+      ? { signal: contextOrSignal }
+      : (contextOrSignal ?? {});
   const allowed = mode === 'plan' ? PLAN_MODE_TOOLS : BUILD_MODE_TOOLS;
   if (!allowed.has(name)) {
     return {
@@ -271,6 +289,7 @@ export async function executeModeGatedTool(
       }
       case 'apply_diff': {
         const parsed = ApplyDiffSchema.parse(rawArgs);
+        context.checkpoint?.snapshotBeforeWrite(parsed.path);
         const res = executeApplyDiff(parsed);
         return {
           ok: true,
@@ -280,6 +299,7 @@ export async function executeModeGatedTool(
       }
       case 'create_file': {
         const parsed = CreateFileSchema.parse(rawArgs);
+        context.checkpoint?.snapshotBeforeWrite(parsed.path);
         const res = executeCreateFile(parsed);
         return {
           ok: true,
@@ -289,6 +309,7 @@ export async function executeModeGatedTool(
       }
       case 'delete_file': {
         const parsed = DeleteFileSchema.parse(rawArgs);
+        context.checkpoint?.snapshotBeforeWrite(parsed.path);
         const res = executeDeleteFile(parsed);
         return {
           ok: true,
@@ -298,7 +319,31 @@ export async function executeModeGatedTool(
       }
       case 'run_command': {
         const parsed = RunCommandSchema.parse(rawArgs);
-        const res = await executeRunCommand(parsed, signal);
+        const autoApproved =
+          context.autoApproveCommands ||
+          process.env.BRUKK_AUTO_APPROVE === '1' ||
+          isAutoApprovedCommand(parsed.command);
+
+        if (!autoApproved) {
+          const cwdPath = parsed.cwd
+            ? resolveSafePath(parsed.cwd).absolutePath
+            : getWorkspaceRoot();
+          const approvalId = createApprovalId();
+          context.onApprovalRequired?.({
+            approvalId,
+            command: parsed.command,
+            cwd: cwdPath,
+          });
+          const approved = await waitForCommandApproval(approvalId, context.signal);
+          if (!approved) {
+            return {
+              ok: false,
+              output: 'Command execution denied by user or timed out waiting for approval.',
+            };
+          }
+        }
+
+        const res = await executeRunCommand(parsed, context.signal);
         return {
           ok: !res.timedOut && res.exitCode === 0,
           output: res.output,

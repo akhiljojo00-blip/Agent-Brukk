@@ -1,9 +1,12 @@
 import type {
   AgentEvent,
   AgentMode,
+  FileTreeNode,
   ProviderId,
   ProvidersResponse,
+  SessionSummary,
   SkillSummary,
+  StoredSession,
   TraceSpan,
   TraceSummary,
   WorkspaceResponse,
@@ -133,6 +136,60 @@ export async function setWorkspacePath(path: string): Promise<WorkspaceResponse>
     body: JSON.stringify({ path }),
   });
   return parseJson<WorkspaceResponse>(res);
+}
+
+export async function fetchSessions(workspace?: string): Promise<{ sessions: SessionSummary[] }> {
+  const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+  const res = await apiFetch(`/api/sessions${qs}`);
+  return parseJson<{ sessions: SessionSummary[] }>(res);
+}
+
+export async function fetchSessionById(id: string): Promise<{ session: StoredSession }> {
+  const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}`);
+  return parseJson<{ session: StoredSession }>(res);
+}
+
+export async function saveSessionApi(payload: {
+  id?: string;
+  title: string;
+  workspacePath: string;
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  streamItems: unknown[];
+}): Promise<{ session: StoredSession }> {
+  const res = await apiFetch('/api/sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJson<{ session: StoredSession }>(res);
+}
+
+export async function deleteSessionApi(id: string): Promise<void> {
+  const res = await apiFetch(`/api/sessions/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  await parseJson(res);
+}
+
+export async function revertCheckpointApi(checkpointId: string): Promise<{
+  checkpointId: string;
+  restoredFiles: string[];
+  deletedFiles: string[];
+  tree: FileTreeNode[];
+}> {
+  const res = await apiFetch(`/api/checkpoints/${encodeURIComponent(checkpointId)}/revert`, {
+    method: 'POST',
+  });
+  return parseJson(res);
+}
+
+export async function approveCommandApi(approvalId: string, approved: boolean): Promise<void> {
+  const res = await apiFetch('/api/agent/approve', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ approvalId, approved }),
+  });
+  await parseJson(res);
 }
 
 export async function streamAgentRun(
