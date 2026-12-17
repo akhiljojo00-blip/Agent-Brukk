@@ -3,6 +3,7 @@ dist/
 build/
 .env
 .env.*
-.forge/
+.forge/*
+!.forge/mcp.example.json
 *.log
 .DS_Store

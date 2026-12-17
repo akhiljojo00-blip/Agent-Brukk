@@ -34,6 +34,7 @@ import {
   validateProviderCredential,
 } from './providers.js';
 import { smartRouter } from './router.js';
+import { mcpManager } from './mcp/mcpManager.js';
 import { listRecentTraces, readTraceById } from './telemetry/tracer.js';
 import { getActivePlan } from './tools/planStore.js';
 
@@ -160,6 +161,7 @@ app.post('/api/workspace', (req, res) => {
 
   try {
     const root = setWorkspaceRoot(parsed.data.path);
+    void mcpManager.reload();
     res.json({
       root,
       tree: listWorkspaceTree(3),
@@ -184,6 +186,16 @@ app.get('/api/plan', (_req, res) => {
 
 app.get('/api/skills', (_req, res) => {
   res.json({ skills: discoverSkills() });
+});
+
+app.get('/api/mcp/status', async (_req, res) => {
+  await mcpManager.ensureInitialized();
+  res.json(mcpManager.getStatus());
+});
+
+app.post('/api/mcp/reload', async (_req, res) => {
+  await mcpManager.reload();
+  res.json(mcpManager.getStatus());
 });
 
 app.get('/api/traces', (_req, res) => {

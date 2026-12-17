@@ -179,6 +179,19 @@ export interface StoredSession {
   updatedAt: string;
 }
 
+export interface McpServerStatus {
+  name: string;
+  status: 'connected' | 'error' | 'disabled';
+  readOnly: boolean;
+  error: string | null;
+  tools: string[];
+}
+
+export interface McpStatusResponse {
+  configPath: string | null;
+  servers: McpServerStatus[];
+}
+
 export interface TraceSpan {
   type: string;
   timestamp: string;

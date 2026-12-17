@@ -2,6 +2,7 @@ import type {
   AgentEvent,
   AgentMode,
   FileTreeNode,
+  McpStatusResponse,
   ProviderId,
   ProvidersResponse,
   SessionSummary,
@@ -190,6 +191,16 @@ export async function approveCommandApi(approvalId: string, approved: boolean): 
     body: JSON.stringify({ approvalId, approved }),
   });
   await parseJson(res);
+}
+
+export async function fetchMcpStatus(): Promise<McpStatusResponse> {
+  const res = await apiFetch('/api/mcp/status');
+  return parseJson<McpStatusResponse>(res);
+}
+
+export async function reloadMcpServers(): Promise<McpStatusResponse> {
+  const res = await apiFetch('/api/mcp/reload', { method: 'POST' });
+  return parseJson<McpStatusResponse>(res);
 }
 
 export async function streamAgentRun(

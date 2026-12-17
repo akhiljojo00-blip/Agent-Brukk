@@ -10,6 +10,7 @@ import {
   getOpenAIToolsForMode,
 } from '../tools/registry.js';
 import { RunTracer } from '../telemetry/tracer.js';
+import { mcpManager } from '../mcp/mcpManager.js';
 import { CheckpointRecorder } from './checkpointStore.js';
 import {
   type SkillSource,
@@ -240,6 +241,7 @@ export async function runAgentLoop(
     30,
   );
   const role: TaskRole = input.mode === 'plan' ? 'architect' : 'code';
+  await mcpManager.ensureInitialized();
   const tools = getOpenAIToolsForMode(input.mode);
   const availableSkills = discoverSkills();
   const slashSkills = extractSlashSkills(input.prompt, availableSkills);

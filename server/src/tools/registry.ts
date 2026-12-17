@@ -8,7 +8,9 @@ import {
 import type { CheckpointRecorder } from '../core/checkpointStore.js';
 import { type LoadedSkill, loadSkill } from '../core/skills.js';
 import { getWorkspaceRoot, resolveSafePath } from '../guardrails/workspace.js';
+import { mcpManager } from '../mcp/mcpManager.js';
 import type { SavedPlan } from './planStore.js';
+import { FetchUrlSchema, executeFetchUrl } from './webTools.js';
 import {
   ListDirSchema,
   ReadFileSchema,
@@ -38,6 +40,7 @@ const PLAN_MODE_TOOLS = new Set([
   'search_code',
   'save_plan',
   'load_skill',
+  'fetch_url',
 ]);
 const BUILD_MODE_TOOLS = new Set([
   'list_dir',
@@ -48,6 +51,7 @@ const BUILD_MODE_TOOLS = new Set([
   'delete_file',
   'run_command',
   'load_skill',
+  'fetch_url',
 ]);
 
 const LoadSkillSchema = z.object({
@@ -218,13 +222,34 @@ const ALL_TOOL_SCHEMAS: Record<string, OpenAI.Chat.Completions.ChatCompletionToo
       },
     },
   },
+  fetch_url: {
+    type: 'function',
+    function: {
+      name: 'fetch_url',
+      description:
+        'Fetch public web documentation or text over http(s) (read-only, strips HTML, 12K char cap, SSRF-protected).',
+      parameters: {
+        type: 'object',
+        properties: {
+          url: {
+            type: 'string',
+            description: 'Public http:// or https:// URL to fetch.',
+          },
+        },
+        required: ['url'],
+      },
+    },
+  },
 };
 
 export function getOpenAIToolsForMode(
   mode: AgentMode,
 ): OpenAI.Chat.Completions.ChatCompletionTool[] {
   const allowed = mode === 'plan' ? PLAN_MODE_TOOLS : BUILD_MODE_TOOLS;
-  return Array.from(allowed).map((name) => ALL_TOOL_SCHEMAS[name]);
+  return [
+    ...Array.from(allowed).map((name) => ALL_TOOL_SCHEMAS[name]),
+    ...mcpManager.getOpenAITools(mode),
+  ];
 }
 
 export interface ToolExecutionResult {
@@ -260,6 +285,11 @@ export async function executeModeGatedTool(
     contextOrSignal && 'aborted' in contextOrSignal
       ? { signal: contextOrSignal }
       : (contextOrSignal ?? {});
+
+  if (name.startsWith('mcp__') || mcpManager.hasTool(name)) {
+    return mcpManager.executeTool(mode, name, rawArgs);
+  }
+
   const allowed = mode === 'plan' ? PLAN_MODE_TOOLS : BUILD_MODE_TOOLS;
   if (!allowed.has(name)) {
     return {
@@ -372,6 +402,11 @@ export async function executeModeGatedTool(
           skill,
           output: `Skill "${skill.name}" (${skill.source}) activated.${trustNote}\n\n${skill.body}${refsText}`,
         };
+      }
+      case 'fetch_url': {
+        const parsed = FetchUrlSchema.parse(rawArgs);
+        const content = await executeFetchUrl(parsed, context.signal);
+        return { ok: true, output: content };
       }
       default:
         return { ok: false, output: `Unknown tool "${name}".` };

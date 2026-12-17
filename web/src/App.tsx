@@ -11,6 +11,7 @@ import {
   KeyRound,
   Loader2,
   MessageSquare,
+  Plug,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -25,6 +26,7 @@ import {
 } from 'lucide-react';
 import {
   approveCommandApi,
+  fetchMcpStatus,
   fetchProviders,
   fetchSessionById,
   fetchSessions,
@@ -32,6 +34,7 @@ import {
   fetchTraceDetail,
   fetchTraces,
   fetchWorkspace,
+  reloadMcpServers,
   revertCheckpointApi,
   saveSessionApi,
   setUnauthorizedHandler,
@@ -46,6 +49,7 @@ import { UnlockModal } from './components/UnlockModal';
 import type {
   AgentMode,
   FileTreeNode,
+  McpServerStatus,
   ProviderInfo,
   SavedPlan,
   SessionSummary,
@@ -137,10 +141,12 @@ export function App() {
   const streamItemsRef = useRef<StreamItem[]>([]);
   const [revertingCheckpointId, setRevertingCheckpointId] = useState<string | null>(null);
 
-  // Skills & Traces
+  // Skills, MCP & Traces
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [activeSkillNames, setActiveSkillNames] = useState<string[]>([]);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([]);
+  const [reloadingMcp, setReloadingMcp] = useState(false);
   const [traces, setTraces] = useState<TraceSummary[]>([]);
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
   const [selectedSpans, setSelectedSpans] = useState<TraceSpan[]>([]);
@@ -197,6 +203,15 @@ export function App() {
     }
   }, []);
 
+  const loadMcp = useCallback(async () => {
+    try {
+      const data = await fetchMcpStatus();
+      setMcpServers(data.servers);
+    } catch {
+      // Ignore if server offline
+    }
+  }, []);
+
   const loadTraces = useCallback(async () => {
     try {
       const data = await fetchTraces();
@@ -211,9 +226,10 @@ export function App() {
     void loadProviders();
     void loadWorkspace(true);
     void loadSkills();
+    void loadMcp();
     void loadTraces();
     return () => setUnauthorizedHandler(null);
-  }, [loadProviders, loadWorkspace, loadSkills, loadTraces]);
+  }, [loadProviders, loadWorkspace, loadSkills, loadMcp, loadTraces]);
 
   useEffect(() => {
     streamItemsRef.current = streamItems;
@@ -242,6 +258,7 @@ export function App() {
       setSelectedTraceId(null);
       setSelectedSpans([]);
       await loadSkills();
+      await loadMcp();
       await loadSessionsForWorkspace(ws.root, true);
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Invalid workspace path');
@@ -810,6 +827,68 @@ export function App() {
                     </button>
                   );
                 })
+              )}
+            </div>
+          </div>
+
+          {/* MCP Servers */}
+          <div className="border-t border-[#242C37]">
+            <div className="flex items-center justify-between px-3.5 py-2 text-xs font-medium text-[#8B949E]">
+              <span className="flex items-center gap-1.5">
+                <Plug className="h-3.5 w-3.5 text-[#E58A3C]" />
+                MCP Servers ({mcpServers.length})
+              </span>
+              <button
+                type="button"
+                disabled={reloadingMcp}
+                onClick={async () => {
+                  setReloadingMcp(true);
+                  try {
+                    const data = await reloadMcpServers();
+                    setMcpServers(data.servers);
+                  } finally {
+                    setReloadingMcp(false);
+                  }
+                }}
+                className="rounded p-1 text-[#8B949E] transition hover:bg-[#1A2028] hover:text-[#E6EDF3] disabled:opacity-50"
+                title="Reload .forge/mcp.json"
+              >
+                <RefreshCw className={`h-3 w-3 ${reloadingMcp ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+            <div className="max-h-32 space-y-1 overflow-y-auto px-2 pb-2">
+              {mcpServers.length === 0 ? (
+                <p className="px-1.5 py-1 text-[11px] text-[#56606D]">
+                  No MCP servers in <code className="text-[#8B949E]">.forge/mcp.json</code>.
+                </p>
+              ) : (
+                mcpServers.map((srv) => (
+                  <div
+                    key={srv.name}
+                    title={srv.error ?? `${srv.tools.length} tool(s)`}
+                    className="flex items-center justify-between rounded border border-[#242C37] bg-[#0D1014] px-2 py-1 text-xs"
+                  >
+                    <span className="truncate font-mono text-[11px] text-[#C9D1D9]">
+                      {srv.name}
+                    </span>
+                    <div className="ml-1.5 flex shrink-0 items-center gap-1">
+                      <span className="font-mono text-[10px] text-[#8B949E]">
+                        {srv.tools.length}t
+                      </span>
+                      <span
+                        className={`rounded px-1.5 py-0.5 text-[10px] ${
+                          srv.status === 'connected'
+                            ? 'bg-[#34D399]/15 text-[#34D399]'
+                            : srv.status === 'error'
+                              ? 'bg-[#F87171]/15 text-[#F87171]'
+                              : 'bg-[#1A2028] text-[#8B949E]'
+                        }`}
+                      >
+                        {srv.status}
+                      </span>
+                    </div>
+                  </div>
+                ))
               )}
             </div>
           </div>
