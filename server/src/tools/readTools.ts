@@ -78,7 +78,7 @@ export function executeReadFile(args: z.infer<typeof ReadFileSchema>): string {
 
   const slice = allLines.slice(start - 1, end);
   const MAX_READ_CHARS = 12_000;
-  let formatted = slice.map((line, idx) => `${start + idx}: ${line}`).join('\n');
+  let formatted = slice.map((line, idx) => `${start + idx} | ${line}`).join('\n');
   let charTruncatedNote = '';
 
   if (formatted.length > MAX_READ_CHARS) {

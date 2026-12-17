@@ -187,25 +187,66 @@ function loadProjectContextSummary(globalRules: string): string[] {
   return sections;
 }
 
+function isVerificationCommand(command: string): boolean {
+  return /\b(tsc|typecheck|build|test|lint|check|pytest|cargo|vitest|jest)\b/i.test(command);
+}
+
+function isErrorToolOutput(content: string): boolean {
+  return (
+    content.startsWith('Tool error') ||
+    content.startsWith('Security/Mode Gate') ||
+    content.includes('FAILED') ||
+    content.includes('TIMEOUT') ||
+    /Exit code:\s*[1-9]\d*/i.test(content)
+  );
+}
+
 function compactMessages(
   messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[],
 ): OpenAI.Chat.Completions.ChatCompletionMessageParam[] {
-  // Find indices of assistant tool-call turns; keep tool outputs from the latest 3 turns in full
+  // Keep tool outputs from the most recent 4 tool-call steps in full
   const toolTurnIndices: number[] = [];
+  const toolCallMeta = new Map<string, { name: string; target: string }>();
+
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
     if (m.role === 'assistant' && 'tool_calls' in m && m.tool_calls && m.tool_calls.length > 0) {
       toolTurnIndices.push(i);
+      for (const tc of m.tool_calls) {
+        let target = '';
+        try {
+          const parsed = tc.function.arguments
+            ? (JSON.parse(tc.function.arguments) as Record<string, unknown>)
+            : {};
+          if (typeof parsed.path === 'string') target = parsed.path;
+          else if (typeof parsed.command === 'string') target = parsed.command.slice(0, 60);
+          else if (typeof parsed.query === 'string') target = parsed.query.slice(0, 60);
+        } catch {
+          // Ignore malformed args
+        }
+        toolCallMeta.set(tc.id, { name: tc.function.name, target });
+      }
     }
   }
+
   const cutoffIdx =
-    toolTurnIndices.length > 3 ? toolTurnIndices[toolTurnIndices.length - 3] : 0;
+    toolTurnIndices.length > 4 ? toolTurnIndices[toolTurnIndices.length - 4] : 0;
 
   return messages.map((m, idx) => {
-    if (idx < cutoffIdx && m.role === 'tool' && typeof m.content === 'string' && m.content.length > 240) {
+    if (
+      idx < cutoffIdx &&
+      m.role === 'tool' &&
+      typeof m.content === 'string' &&
+      m.content.length > 600 &&
+      !isErrorToolOutput(m.content)
+    ) {
+      const meta = toolCallMeta.get(m.tool_call_id);
+      const label = meta
+        ? `${meta.name}${meta.target ? ` (${meta.target})` : ''}`
+        : 'tool';
       return {
         ...m,
-        content: `[compacted earlier tool output] ${m.content.slice(0, 180)}...`,
+        content: `[compacted earlier ${label} — ok, ${m.content.length} chars omitted]`,
       };
     }
     return m;
@@ -242,13 +283,15 @@ function buildSystemPrompt(
   if (mode === 'plan') {
     base.push(
       'Current mode: CHAT / PLAN MODE (read-only).',
-      'Inspect the codebase with list_dir, read_file, and search_code.',
+      'Verify file paths, symbols, and configs with read_file or search_code before stating facts. Never invent APIs or file paths. Keep answers concise and structured.',
       'When you have a concrete implementation plan ready, call save_plan with a clear title, summary, ordered steps, and targetFiles, then summarize the plan for the user.',
     );
   } else {
     base.push(
       'Current mode: BUILD MODE (read + write + command execution).',
-      'Prefer apply_diff for surgical edits to existing files and create_file for new files. Use run_command to verify builds or tests.',
+      'Workflow: Read -> Minimal Surgical Edit -> Verify -> Report.',
+      'Never rewrite whole files with create_file when a targeted apply_diff works.',
+      'Always run a verification command (typecheck, build, or test) after your final edit and cite the exact command and result in your final summary.',
       'Do not repeat the same failing tool call with identical arguments; inspect the error and adjust.',
     );
     const activePlan = getActivePlan();
@@ -361,11 +404,14 @@ export async function runAgentLoop(
   ];
 
   let stepsUsed = 0;
-  let hasUnverifiedEdits = false;
+  let dirtySinceLastVerify = false;
   let verificationNudged = false;
   let stickyModelKey: string | undefined;
   const modifiedFiles = new Set<string>();
   let verificationPassed: boolean | null = null;
+
+  const effectiveVerification = () =>
+    dirtySinceLastVerify ? (verificationPassed === false ? false : null) : verificationPassed;
 
   try {
     for (let step = 1; step <= maxSteps; step++) {
@@ -378,7 +424,7 @@ export async function runAgentLoop(
           reason: 'aborted',
           mode: input.mode,
           filesModified: modifiedFiles.size,
-          verificationPassed,
+          verificationPassed: effectiveVerification(),
           ...(checkpoint?.hasChanges ? { checkpointId: checkpoint.id } : {}),
         });
         return { runId: tracer.runId, stepsUsed: step - 1, finalStatus: 'aborted' };
@@ -444,7 +490,7 @@ export async function runAgentLoop(
       if (completion.toolCalls.length === 0) {
         if (
           input.mode === 'build' &&
-          hasUnverifiedEdits &&
+          dirtySinceLastVerify &&
           !verificationNudged &&
           step < maxSteps
         ) {
@@ -454,9 +500,9 @@ export async function runAgentLoop(
             content: completion.content || '',
           });
           messages.push({
-            role: 'user',
+            role: 'system',
             content:
-              'You modified files in Build Mode without running a verification command afterwards. Run the appropriate check (typecheck, build, or test) via run_command, or if this project has no check/build step, confirm and summarize.',
+              'You modified files since your last verification. Run the appropriate build/typecheck/test command now to verify your changes before concluding.',
           });
           continue;
         }
@@ -474,7 +520,7 @@ export async function runAgentLoop(
           reason: 'completed',
           mode: input.mode,
           filesModified: modifiedFiles.size,
-          verificationPassed,
+          verificationPassed: effectiveVerification(),
           ...(checkpoint?.hasChanges ? { checkpointId: checkpoint.id } : {}),
         });
         return { runId: tracer.runId, stepsUsed: step, finalStatus: 'completed' };
@@ -495,7 +541,7 @@ export async function runAgentLoop(
             reason: 'aborted',
             mode: input.mode,
             filesModified: modifiedFiles.size,
-            verificationPassed,
+            verificationPassed: effectiveVerification(),
             ...(checkpoint?.hasChanges ? { checkpointId: checkpoint.id } : {}),
           });
           return { runId: tracer.runId, stepsUsed: step, finalStatus: 'aborted' };
@@ -572,20 +618,30 @@ export async function runAgentLoop(
           });
         }
         if (result.diff) {
-          hasUnverifiedEdits = true;
+          dirtySinceLastVerify = true;
           verificationNudged = false;
+          verificationPassed = null;
           modifiedFiles.add(result.diff.path);
+          if (result.hooks && result.hooks.length > 0) {
+            const hooksOk = result.hooks.every((h) => h.ok);
+            dirtySinceLastVerify = !hooksOk;
+            verificationPassed = hooksOk;
+          }
           emit({ type: 'diff_applied', path: result.diff.path, preview: result.diff.preview });
         }
         if (result.deletedPath) {
-          hasUnverifiedEdits = true;
+          dirtySinceLastVerify = true;
           verificationNudged = false;
+          verificationPassed = null;
           modifiedFiles.add(result.deletedPath);
           emit({ type: 'file_deleted', path: result.deletedPath });
         }
         if (result.terminal) {
-          hasUnverifiedEdits = false;
-          verificationPassed = !result.terminal.timedOut && result.terminal.exitCode === 0;
+          const cmdOk = !result.terminal.timedOut && result.terminal.exitCode === 0;
+          if (isVerificationCommand(result.terminal.command)) {
+            dirtySinceLastVerify = !cmdOk;
+            verificationPassed = cmdOk;
+          }
           emit({ type: 'terminal_output', ...result.terminal });
         }
 
@@ -604,7 +660,7 @@ export async function runAgentLoop(
       reason: 'max_steps',
       mode: input.mode,
       filesModified: modifiedFiles.size,
-      verificationPassed,
+      verificationPassed: effectiveVerification(),
       ...(checkpoint?.hasChanges ? { checkpointId: checkpoint.id } : {}),
     });
     return { runId: tracer.runId, stepsUsed: maxSteps, finalStatus: 'max_steps' };

@@ -50,7 +50,7 @@ function findClosestContext(fileLines: string[], searchLines: string[]): string 
   if (matchIdx === -1) {
     const preview = fileLines
       .slice(0, 12)
-      .map((l, i) => `${i + 1}: ${l}`)
+      .map((l, i) => `${i + 1} | ${l}`)
       .join('\n');
     return `\nFirst lines of file:\n${preview}`;
   }
@@ -59,7 +59,7 @@ function findClosestContext(fileLines: string[], searchLines: string[]): string 
   const to = Math.min(fileLines.length, matchIdx + 6);
   const snippet = fileLines
     .slice(from, to)
-    .map((l, i) => `${from + i + 1}: ${l}`)
+    .map((l, i) => `${from + i + 1} | ${l}`)
     .join('\n');
   return `\nClosest lines around line ${matchIdx + 1}:\n${snippet}`;
 }
