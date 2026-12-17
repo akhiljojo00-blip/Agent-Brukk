@@ -6,9 +6,10 @@ interface ToolCallCardProps {
   args: unknown;
   status: 'running' | 'ok' | 'error';
   output?: string;
+  hooks?: Array<{ name: string; ok: boolean }>;
 }
 
-export function ToolCallCard({ name, args, status, output }: ToolCallCardProps) {
+export function ToolCallCard({ name, args, status, output, hooks }: ToolCallCardProps) {
   const [expanded, setExpanded] = useState(false);
 
   return (
@@ -49,6 +50,28 @@ export function ToolCallCard({ name, args, status, output }: ToolCallCardProps) 
           )}
         </span>
       </button>
+
+      {hooks && hooks.length > 0 && (
+        <div className="flex flex-wrap gap-1.5 border-t border-[#242C37] bg-[#0D1014]/60 px-3 py-1.5">
+          {hooks.map((h, i) => (
+            <span
+              key={`${h.name}-${i}`}
+              className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-mono text-[10px] ${
+                h.ok
+                  ? 'bg-[#34D399]/15 text-[#34D399]'
+                  : 'bg-[#F87171]/15 text-[#F87171]'
+              }`}
+            >
+              {h.ok ? (
+                <CheckCircle2 className="h-2.5 w-2.5" />
+              ) : (
+                <XCircle className="h-2.5 w-2.5" />
+              )}
+              Hook: {h.name} {h.ok ? 'passed' : 'failed'}
+            </span>
+          ))}
+        </div>
+      )}
 
       {expanded && (
         <div className="space-y-2 border-t border-[#242C37] bg-[#0D1014] p-3">

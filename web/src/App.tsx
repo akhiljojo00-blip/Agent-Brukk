@@ -15,6 +15,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Send,
   Shield,
   ShieldAlert,
@@ -70,6 +71,16 @@ type StreamItem =
       args: unknown;
       status: 'running' | 'ok' | 'error';
       output?: string;
+      hooks?: Array<{ name: string; ok: boolean }>;
+    }
+  | {
+      id: string;
+      kind: 'subagent';
+      subagentId: string;
+      query: string;
+      path?: string;
+      status: 'running' | 'done' | 'error';
+      stepsUsed?: number;
     }
   | { id: string; kind: 'diff'; path: string; preview: string }
   | { id: string; kind: 'plan'; plan: SavedPlan }
@@ -367,12 +378,41 @@ export function App() {
                           ...item,
                           status: event.ok ? 'ok' : 'error',
                           output: event.output,
+                          hooks: event.hooks,
                         }
                       : item,
                   ),
                 );
                 break;
               }
+
+              case 'subagent_start':
+                setStreamItems((prev) => [
+                  ...prev,
+                  {
+                    id: crypto.randomUUID(),
+                    kind: 'subagent',
+                    subagentId: event.id,
+                    query: event.query,
+                    path: event.path,
+                    status: 'running',
+                  },
+                ]);
+                break;
+
+              case 'subagent_done':
+                setStreamItems((prev) =>
+                  prev.map((item) =>
+                    item.kind === 'subagent' && item.subagentId === event.id
+                      ? {
+                          ...item,
+                          status: event.ok ? 'done' : 'error',
+                          stepsUsed: event.stepsUsed,
+                        }
+                      : item,
+                  ),
+                );
+                break;
 
               case 'plan_ready':
                 setActivePlan(event.plan);
@@ -974,7 +1014,41 @@ export function App() {
                         args={item.args}
                         status={item.status}
                         output={item.output}
+                        hooks={item.hooks}
                       />
+                    );
+                  }
+
+                  if (item.kind === 'subagent') {
+                    return (
+                      <div
+                        key={item.id}
+                        className="flex items-center justify-between gap-2 rounded-md border border-[#242C37] bg-[#13171D] px-3 py-2 text-xs"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <Search className="h-3.5 w-3.5 shrink-0 text-[#E58A3C]" />
+                          <span className="font-mono text-[11px] font-medium text-[#E6EDF3]">
+                            explore_codebase
+                          </span>
+                          <span className="truncate text-[11px] text-[#8B949E]">
+                            {item.query}
+                          </span>
+                        </div>
+                        <span className="flex shrink-0 items-center gap-1 font-mono text-[11px]">
+                          {item.status === 'running' ? (
+                            <>
+                              <Loader2 className="h-3 w-3 animate-spin text-[#E58A3C]" />
+                              <span className="text-[#8B949E]">Exploring...</span>
+                            </>
+                          ) : item.status === 'done' ? (
+                            <span className="text-[#34D399]">
+                              Done ({item.stepsUsed ?? 0}s)
+                            </span>
+                          ) : (
+                            <span className="text-[#F87171]">Stopped</span>
+                          )}
+                        </span>
+                      </div>
                     );
                   }
 

@@ -5,5 +5,6 @@ build/
 .env.*
 .forge/*
 !.forge/mcp.example.json
+!.forge/hooks.example.json
 *.log
 .DS_Store

@@ -57,6 +57,20 @@ export type AgentEvent =
       name: string;
       ok: boolean;
       output: string;
+      hooks?: Array<{ name: string; ok: boolean }>;
+    }
+  | {
+      type: 'subagent_start';
+      id: string;
+      query: string;
+      path?: string;
+    }
+  | {
+      type: 'subagent_done';
+      id: string;
+      query: string;
+      stepsUsed: number;
+      ok: boolean;
     }
   | { type: 'plan_ready'; plan: SavedPlan }
   | { type: 'diff_applied'; path: string; preview: string }
@@ -454,6 +468,18 @@ export async function runAgentLoop(
               cwd: info.cwd,
             });
           },
+          onSubagentStart: (info) => {
+            emit({
+              type: 'subagent_start',
+              ...info,
+            });
+          },
+          onSubagentDone: (info) => {
+            emit({
+              type: 'subagent_done',
+              ...info,
+            });
+          },
         });
         tracer.logToolCall({
           step,
@@ -470,6 +496,7 @@ export async function runAgentLoop(
           name: tc.function.name,
           ok: result.ok,
           output: result.output,
+          ...(result.hooks ? { hooks: result.hooks } : {}),
         });
 
         if (result.plan) {

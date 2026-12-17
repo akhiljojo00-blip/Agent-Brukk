@@ -99,7 +99,17 @@ export type AgentEvent =
       trace: FailoverAttempt[];
     }
   | { type: 'tool_call'; step: number; id: string; name: string; args: unknown }
-  | { type: 'tool_result'; step: number; id: string; name: string; ok: boolean; output: string }
+  | {
+      type: 'tool_result';
+      step: number;
+      id: string;
+      name: string;
+      ok: boolean;
+      output: string;
+      hooks?: Array<{ name: string; ok: boolean }>;
+    }
+  | { type: 'subagent_start'; id: string; query: string; path?: string }
+  | { type: 'subagent_done'; id: string; query: string; stepsUsed: number; ok: boolean }
   | { type: 'plan_ready'; plan: SavedPlan }
   | { type: 'diff_applied'; path: string; preview: string }
   | { type: 'file_deleted'; path: string }

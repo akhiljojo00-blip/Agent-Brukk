@@ -1,0 +1,10 @@
+{
+  "postEdit": [
+    {
+      "name": "typecheck",
+      "command": "npx tsc --noEmit",
+      "match": "\\.(ts|tsx)$",
+      "timeoutMs": 30000
+    }
+  ]
+}

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import type OpenAI from 'openai';
 import { z } from 'zod';
 import {
@@ -6,7 +7,9 @@ import {
   waitForCommandApproval,
 } from '../core/approvalGate.js';
 import type { CheckpointRecorder } from '../core/checkpointStore.js';
+import { runPostEditHooks } from '../core/hooks.js';
 import { type LoadedSkill, loadSkill } from '../core/skills.js';
+import { ExploreCodebaseSchema, runExploreSubagent } from '../core/subAgent.js';
 import { getWorkspaceRoot, resolveSafePath } from '../guardrails/workspace.js';
 import { mcpManager } from '../mcp/mcpManager.js';
 import type { SavedPlan } from './planStore.js';
@@ -41,6 +44,7 @@ const PLAN_MODE_TOOLS = new Set([
   'save_plan',
   'load_skill',
   'fetch_url',
+  'explore_codebase',
 ]);
 const BUILD_MODE_TOOLS = new Set([
   'list_dir',
@@ -52,6 +56,7 @@ const BUILD_MODE_TOOLS = new Set([
   'run_command',
   'load_skill',
   'fetch_url',
+  'explore_codebase',
 ]);
 
 const LoadSkillSchema = z.object({
@@ -240,6 +245,28 @@ const ALL_TOOL_SCHEMAS: Record<string, OpenAI.Chat.Completions.ChatCompletionToo
       },
     },
   },
+  explore_codebase: {
+    type: 'function',
+    function: {
+      name: 'explore_codebase',
+      description:
+        'Delegate read-only codebase exploration (max 6 steps) to a fast sub-agent and get a concise summary of files, symbols, and line numbers.',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: {
+            type: 'string',
+            description: 'Question or topic to investigate in the codebase.',
+          },
+          path: {
+            type: 'string',
+            description: 'Optional relative subdirectory to focus on.',
+          },
+        },
+        required: ['query'],
+      },
+    },
+  },
 };
 
 export function getOpenAIToolsForMode(
@@ -259,6 +286,7 @@ export interface ToolExecutionResult {
   skill?: LoadedSkill;
   diff?: { path: string; preview: string };
   deletedPath?: string;
+  hooks?: Array<{ name: string; ok: boolean }>;
   terminal?: {
     command: string;
     stdout: string;
@@ -273,6 +301,8 @@ export interface ToolExecutionContext {
   checkpoint?: CheckpointRecorder;
   autoApproveCommands?: boolean;
   onApprovalRequired?: (info: { approvalId: string; command: string; cwd: string }) => void;
+  onSubagentStart?: (info: { id: string; query: string; path?: string }) => void;
+  onSubagentDone?: (info: { id: string; query: string; stepsUsed: number; ok: boolean }) => void;
 }
 
 export async function executeModeGatedTool(
@@ -321,20 +351,28 @@ export async function executeModeGatedTool(
         const parsed = ApplyDiffSchema.parse(rawArgs);
         context.checkpoint?.snapshotBeforeWrite(parsed.path);
         const res = executeApplyDiff(parsed);
+        const hookRun = await runPostEditHooks(res.relativePath, context.signal);
         return {
           ok: true,
-          output: res.output,
+          output: res.output + hookRun.summaryText,
           diff: { path: res.relativePath, preview: res.diffPreview },
+          ...(hookRun.results.length > 0
+            ? { hooks: hookRun.results.map((h) => ({ name: h.name, ok: h.ok })) }
+            : {}),
         };
       }
       case 'create_file': {
         const parsed = CreateFileSchema.parse(rawArgs);
         context.checkpoint?.snapshotBeforeWrite(parsed.path);
         const res = executeCreateFile(parsed);
+        const hookRun = await runPostEditHooks(res.relativePath, context.signal);
         return {
           ok: true,
-          output: res.output,
+          output: res.output + hookRun.summaryText,
           diff: { path: res.relativePath, preview: res.diffPreview },
+          ...(hookRun.results.length > 0
+            ? { hooks: hookRun.results.map((h) => ({ name: h.name, ok: h.ok })) }
+            : {}),
         };
       }
       case 'delete_file': {
@@ -407,6 +445,19 @@ export async function executeModeGatedTool(
         const parsed = FetchUrlSchema.parse(rawArgs);
         const content = await executeFetchUrl(parsed, context.signal);
         return { ok: true, output: content };
+      }
+      case 'explore_codebase': {
+        const parsed = ExploreCodebaseSchema.parse(rawArgs);
+        const id = `sub_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        context.onSubagentStart?.({ id, query: parsed.query, path: parsed.path });
+        const res = await runExploreSubagent(parsed, context.signal);
+        context.onSubagentDone?.({
+          id,
+          query: parsed.query,
+          stepsUsed: res.stepsUsed,
+          ok: res.ok,
+        });
+        return { ok: res.ok, output: res.summary };
       }
       default:
         return { ok: false, output: `Unknown tool "${name}".` };

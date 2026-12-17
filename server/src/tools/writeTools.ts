@@ -206,7 +206,7 @@ const SAFE_ENV_KEYS = new Set([
 
 const SENSITIVE_ENV_PATTERN = /key|secret|token|password|auth|credential|private|aws_|gcp_|azure_/i;
 
-function buildSafeCommandEnv(): Record<string, string> {
+export function buildSafeCommandEnv(): Record<string, string> {
   const safeEnv: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined) continue;
