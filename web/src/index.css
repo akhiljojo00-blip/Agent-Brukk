@@ -1,6 +1,25 @@
 @import "tailwindcss";
 
 @layer base {
+  :root,
+  [data-accent="gold"] {
+    --accent: #E58A3C;
+    --accent-hover: #F09A4E;
+    --accent-soft: rgba(229, 138, 60, 0.14);
+  }
+
+  [data-accent="sapphire"] {
+    --accent: #3B82F6;
+    --accent-hover: #60A5FA;
+    --accent-soft: rgba(59, 130, 246, 0.14);
+  }
+
+  [data-accent="emerald"] {
+    --accent: #10B981;
+    --accent-hover: #34D399;
+    --accent-soft: rgba(16, 185, 129, 0.14);
+  }
+
   :root {
     --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif;
     --font-display: 'Space Grotesk', 'IBM Plex Sans', sans-serif;
@@ -9,7 +28,7 @@
 
   body {
     font-family: var(--font-sans);
-    background-color: #0D1014;
+    background-color: #0B0E12;
     color: #E6EDF3;
     overflow: hidden;
   }
@@ -23,7 +42,6 @@
   }
 }
 
-/* Subtle custom scrollbars for dark studio panes */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

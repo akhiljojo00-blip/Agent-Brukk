@@ -202,6 +202,27 @@ export interface McpStatusResponse {
   servers: McpServerStatus[];
 }
 
+export type AutonomyMode = 'standard' | 'turbo';
+export type ThemeAccent = 'gold' | 'sapphire' | 'emerald';
+export type UiDensity = 'comfortable' | 'compact';
+
+export interface AppSettings {
+  autonomyMode: AutonomyMode;
+  maxSteps: number;
+  autoCheckpoint: boolean;
+  stickyModel: boolean;
+  rateLimitCooldownSec: number;
+  globalRules: string;
+  themeAccent: ThemeAccent;
+  uiDensity: UiDensity;
+}
+
+export interface GitStatusResponse {
+  isGitRepo: boolean;
+  branch: string | null;
+  dirtyCount: number;
+}
+
 export interface TraceSpan {
   type: string;
   timestamp: string;

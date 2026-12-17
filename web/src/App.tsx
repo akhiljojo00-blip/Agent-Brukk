@@ -8,6 +8,7 @@ import {
   FileText,
   Flame,
   FolderTree,
+  GitBranch,
   KeyRound,
   Loader2,
   MessageSquare,
@@ -17,6 +18,7 @@ import {
   RotateCcw,
   Search,
   Send,
+  Settings,
   Shield,
   ShieldAlert,
   Sparkles,
@@ -27,10 +29,12 @@ import {
 } from 'lucide-react';
 import {
   approveCommandApi,
+  fetchGitStatus,
   fetchMcpStatus,
   fetchProviders,
   fetchSessionById,
   fetchSessions,
+  fetchSettings,
   fetchSkills,
   fetchTraceDetail,
   fetchTraces,
@@ -43,13 +47,16 @@ import {
   streamAgentRun,
 } from './api';
 import { FileTree } from './components/FileTree';
-import { ModelSettingsModal } from './components/ModelSettingsModal';
+import { MarkdownMessage } from './components/MarkdownMessage';
 import { PlanApprovalCard } from './components/PlanApprovalCard';
+import { SettingsModal } from './components/SettingsModal';
 import { ToolCallCard } from './components/ToolCallCard';
 import { UnlockModal } from './components/UnlockModal';
 import type {
   AgentMode,
+  AppSettings,
   FileTreeNode,
+  GitStatusResponse,
   McpServerStatus,
   ProviderInfo,
   SavedPlan,
@@ -117,12 +124,43 @@ type StreamItem =
 type RightTab = 'plan' | 'terminal' | 'telemetry';
 type MobilePane = 'chat' | 'files' | 'inspect';
 
+const DEFAULT_SETTINGS: AppSettings = {
+  autonomyMode: 'standard',
+  maxSteps: 20,
+  autoCheckpoint: true,
+  stickyModel: true,
+  rateLimitCooldownSec: 300,
+  globalRules: '',
+  themeAccent: 'gold',
+  uiDensity: 'comfortable',
+};
+
+function flattenFilePaths(nodes: FileTreeNode[]): string[] {
+  const out: string[] = [];
+  for (const n of nodes) {
+    if (n.type === 'file') {
+      out.push(n.path);
+    } else if (n.children) {
+      out.push(...flattenFilePaths(n.children));
+    }
+  }
+  return out;
+}
+
 export function App() {
   const [providers, setProviders] = useState<ProviderInfo[]>([]);
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [gitStatus, setGitStatus] = useState<GitStatusResponse>({
+    isGitRepo: false,
+    branch: null,
+    dirtyCount: 0,
+  });
   const [serverError, setServerError] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [unlockOpen, setUnlockOpen] = useState(false);
   const [mobilePane, setMobilePane] = useState<MobilePane>('chat');
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionDismissed, setMentionDismissed] = useState(false);
 
   // Workspace & Mode
   const [workspaceInput, setWorkspaceInput] = useState('');
@@ -223,6 +261,24 @@ export function App() {
     }
   }, []);
 
+  const loadSettings = useCallback(async () => {
+    try {
+      const data = await fetchSettings();
+      setSettings(data.settings);
+    } catch {
+      // Keep default settings
+    }
+  }, []);
+
+  const loadGitStatus = useCallback(async () => {
+    try {
+      const data = await fetchGitStatus();
+      setGitStatus(data);
+    } catch {
+      setGitStatus({ isGitRepo: false, branch: null, dirtyCount: 0 });
+    }
+  }, []);
+
   const loadTraces = useCallback(async () => {
     try {
       const data = await fetchTraces();
@@ -234,13 +290,15 @@ export function App() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => setUnlockOpen(true));
+    void loadSettings();
     void loadProviders();
     void loadWorkspace(true);
     void loadSkills();
     void loadMcp();
+    void loadGitStatus();
     void loadTraces();
     return () => setUnauthorizedHandler(null);
-  }, [loadProviders, loadWorkspace, loadSkills, loadMcp, loadTraces]);
+  }, [loadSettings, loadProviders, loadWorkspace, loadSkills, loadMcp, loadGitStatus, loadTraces]);
 
   useEffect(() => {
     streamItemsRef.current = streamItems;
@@ -270,6 +328,7 @@ export function App() {
       setSelectedSpans([]);
       await loadSkills();
       await loadMcp();
+      await loadGitStatus();
       await loadSessionsForWorkspace(ws.root, true);
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Invalid workspace path');
@@ -317,7 +376,7 @@ export function App() {
           {
             prompt: trimmed,
             mode: targetMode,
-            maxSteps: targetMode === 'build' ? 25 : 15,
+            maxSteps: targetMode === 'build' ? settings.maxSteps : Math.min(settings.maxSteps, 15),
             history,
           },
           (event) => {
@@ -584,10 +643,11 @@ export function App() {
         }
         void loadProviders();
         void loadWorkspace();
+        void loadGitStatus();
         void loadTraces();
       }
     },
-    [running, streamItems, workspaceRoot, currentSessionId, loadSessionsForWorkspace, loadProviders, loadWorkspace, loadTraces],
+    [running, streamItems, workspaceRoot, currentSessionId, settings.maxSteps, loadSessionsForWorkspace, loadProviders, loadWorkspace, loadGitStatus, loadTraces],
   );
 
   const slashMatch = prompt.match(/(?:^|\s)\/([a-z0-9_-]*)$/i);
@@ -596,6 +656,24 @@ export function App() {
     slashQuery !== null
       ? skills.filter((s) => s.name.toLowerCase().includes(slashQuery))
       : [];
+
+  const allWorkspaceFiles = flattenFilePaths(workspaceTree);
+  const atMatch = !mentionDismissed ? prompt.match(/(?:^|\s)@([a-zA-Z0-9_./\\-]*)$/) : null;
+  const atQuery = atMatch ? atMatch[1].toLowerCase() : null;
+  const atMatches =
+    atQuery !== null
+      ? allWorkspaceFiles.filter((f) => f.toLowerCase().includes(atQuery)).slice(0, 12)
+      : [];
+
+  function insertAtFile(filePath: string) {
+    setPrompt((prev) =>
+      prev.replace(/(?:^|\s)@([a-zA-Z0-9_./\\-]*)$/, (full) => {
+        const leadingSpace = full.startsWith(' ') ? ' ' : '';
+        return `${leadingSpace}@${filePath} `;
+      }),
+    );
+    setMentionIndex(0);
+  }
 
   function insertSlashSkill(skillName: string) {
     setPrompt((prev) => prev.replace(/(?:^|\s)\/([a-z0-9_-]*)$/i, (full) => {
@@ -622,12 +700,16 @@ export function App() {
   }
 
   return (
-    <div className="flex h-screen w-screen flex-col bg-[#0D1014] text-[#E6EDF3]">
+    <div
+      data-accent={settings.themeAccent}
+      data-density={settings.uiDensity}
+      className="flex h-screen w-screen flex-col bg-[#0B0E12] text-[#E6EDF3]"
+    >
       {/* Top Bar */}
       <header className="flex h-12 shrink-0 items-center justify-between border-b border-[#242C37] bg-[#13171D] px-4">
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2">
-            <div className="flex h-7 w-7 items-center justify-center rounded-md bg-[#E58A3C] text-[#0D1014]">
+            <div className="flex h-7 w-7 items-center justify-center rounded-md bg-[var(--accent)] text-[#0B0E12]">
               <Flame className="h-4 w-4 stroke-[2.25]" />
             </div>
             <span className="font-display text-sm font-bold tracking-tight text-[#E6EDF3]">
@@ -641,7 +723,7 @@ export function App() {
             className={`hidden items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[11px] sm:inline-flex ${
               mode === 'plan'
                 ? 'bg-[#34D399]/10 text-[#34D399]'
-                : 'bg-[#E58A3C]/15 text-[#E58A3C]'
+                : 'bg-[var(--accent-soft)] text-[var(--accent)]'
             }`}
           >
             {mode === 'plan' ? (
@@ -656,6 +738,21 @@ export function App() {
               </>
             )}
           </span>
+
+          {gitStatus.isGitRepo && gitStatus.branch && (
+            <span
+              className="hidden items-center gap-1.5 rounded border border-[#242C37] bg-[#0B0E12] px-2 py-0.5 font-mono text-[11px] text-[#C9D1D9] md:inline-flex"
+              title={`${gitStatus.dirtyCount} uncommitted change(s)`}
+            >
+              <GitBranch className="h-3 w-3 text-[var(--accent)]" />
+              <span>{gitStatus.branch}</span>
+              {gitStatus.dirtyCount > 0 && (
+                <span className="rounded bg-[var(--accent-soft)] px-1 text-[10px] text-[var(--accent)]">
+                  {gitStatus.dirtyCount}
+                </span>
+              )}
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2">
@@ -716,12 +813,12 @@ export function App() {
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-md border border-[#242C37] bg-[#1A2028] px-3 py-1.5 text-xs font-medium text-[#E6EDF3] transition hover:border-[#E58A3C]/60 hover:text-[#E58A3C]"
+            className="inline-flex items-center gap-1.5 rounded-md border border-[#242C37] bg-[#1A2028] px-3 py-1.5 text-xs font-medium text-[#E6EDF3] transition hover:border-[var(--accent)]/60 hover:text-[var(--accent)]"
           >
-            <KeyRound className="h-3.5 w-3.5 text-[#E58A3C]" />
-            Model Settings
+            <Settings className="h-3.5 w-3.5 text-[var(--accent)]" />
+            Settings
             {configuredProvidersCount > 0 && (
-              <span className="rounded bg-[#E58A3C]/15 px-1.5 font-mono text-[10px] text-[#E58A3C]">
+              <span className="rounded bg-[var(--accent-soft)] px-1.5 font-mono text-[10px] text-[var(--accent)]">
                 {configuredProvidersCount}
               </span>
             )}
@@ -1261,6 +1358,7 @@ export function App() {
                                   try {
                                     const res = await revertCheckpointApi(item.checkpointId);
                                     setWorkspaceTree(res.tree);
+                                    void loadGitStatus();
                                     setStreamItems((prev) =>
                                       prev.map((s) =>
                                         s.id === item.id && s.kind === 'build_summary'
@@ -1299,9 +1397,7 @@ export function App() {
                           {item.providerId}:{item.modelId}
                         </span>
                       </div>
-                      <div className="whitespace-pre-wrap text-sm leading-relaxed text-[#E6EDF3]">
-                        {item.content}
-                      </div>
+                      <MarkdownMessage content={item.content} />
                     </div>
                   );
                 })}
@@ -1354,14 +1450,64 @@ export function App() {
                 </div>
               )}
 
+              {atMatches.length > 0 && slashMatches.length === 0 && !running && (
+                <div className="absolute bottom-full left-0 z-20 mb-2 w-full max-w-md overflow-hidden rounded-md border border-[#242C37] bg-[#13171D] shadow-xl">
+                  <div className="border-b border-[#242C37] px-3 py-1.5 text-[10px] font-medium text-[#8B949E]">
+                    Pin Workspace File (Tab or Enter to insert, Esc to close)
+                  </div>
+                  <div className="max-h-48 overflow-y-auto p-1">
+                    {atMatches.map((filePath, idx) => (
+                      <button
+                        key={filePath}
+                        type="button"
+                        onClick={() => insertAtFile(filePath)}
+                        className={`flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-left font-mono text-xs transition ${
+                          idx === mentionIndex % atMatches.length
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'text-[#E6EDF3] hover:bg-[#1A2028]'
+                        }`}
+                      >
+                        <FileText className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                        <span className="truncate">{filePath}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               <textarea
                 rows={2}
                 value={prompt}
                 onChange={(e) => {
                   setPrompt(e.target.value);
                   setSlashIndex(0);
+                  setMentionIndex(0);
+                  setMentionDismissed(false);
                 }}
                 onKeyDown={(e) => {
+                  if (atMatches.length > 0 && slashMatches.length === 0) {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setMentionDismissed(true);
+                      return;
+                    }
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setMentionIndex((i) => (i + 1) % atMatches.length);
+                      return;
+                    }
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setMentionIndex((i) => (i - 1 + atMatches.length) % atMatches.length);
+                      return;
+                    }
+                    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+                      e.preventDefault();
+                      const target = atMatches[mentionIndex % atMatches.length];
+                      if (target) insertAtFile(target);
+                      return;
+                    }
+                  }
                   if (slashMatches.length > 0) {
                     if (e.key === 'ArrowDown') {
                       e.preventDefault();
@@ -1697,18 +1843,30 @@ export function App() {
         </button>
       </nav>
 
-      <ModelSettingsModal
+      <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         providers={providers}
-        onUpdated={loadProviders}
+        settings={settings}
+        workspaceRoot={workspaceRoot}
+        onProvidersUpdated={loadProviders}
+        onSettingsUpdated={(next) => setSettings(next)}
+        onMcpUpdated={(status) => setMcpServers(status.servers)}
       />
 
       <UnlockModal
         open={unlockOpen}
         onUnlocked={async () => {
           setUnlockOpen(false);
-          await Promise.all([loadProviders(), loadWorkspace(), loadSkills(), loadTraces()]);
+          await Promise.all([
+            loadSettings(),
+            loadProviders(),
+            loadWorkspace(),
+            loadSkills(),
+            loadMcp(),
+            loadGitStatus(),
+            loadTraces(),
+          ]);
         }}
       />
     </div>

@@ -1,4 +1,5 @@
 import type OpenAI from 'openai';
+import { getSettings } from './core/settingsStore.js';
 import { getProviderCredential } from './keystore.js';
 import {
   MODEL_CATALOG,
@@ -12,7 +13,6 @@ import {
 
 const FAILOVER_STATUS_CODES = new Set([429, 402, 503, 401, 404, 400, 410]);
 const DEFAULT_TRANSIENT_COOLDOWN_MS = 25_000;
-const RATE_LIMIT_COOLDOWN_MS = 300_000;
 const AUTH_COOLDOWN_MS = 300_000;
 const MAX_WAIT_CYCLE_MS = 40_000;
 const MAX_WAIT_CYCLES = 2;
@@ -82,7 +82,7 @@ function parseRetryDelayMs(err: unknown, message: string, statusCode?: number): 
   }
 
   if (statusCode === 429) {
-    return RATE_LIMIT_COOLDOWN_MS;
+    return getSettings().rateLimitCooldownSec * 1000;
   }
 
   // Check retry-after header if present on SDK error

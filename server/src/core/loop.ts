@@ -12,6 +12,7 @@ import {
 import { RunTracer } from '../telemetry/tracer.js';
 import { mcpManager } from '../mcp/mcpManager.js';
 import { CheckpointRecorder } from './checkpointStore.js';
+import { getSettings } from './settingsStore.js';
 import {
   type SkillSource,
   type SkillSummary,
@@ -127,8 +128,26 @@ export interface RunAgentLoopInput {
   autoApproveCommands?: boolean;
 }
 
-function loadProjectContextSummary(): string[] {
+function loadProjectContextSummary(globalRules: string): string[] {
   const sections: string[] = [];
+
+  if (globalRules.trim()) {
+    sections.push('', 'Global User Rules:', globalRules.trim().slice(0, 4000));
+  }
+
+  try {
+    const { absolutePath } = resolveSafePath('BRUKK.md');
+    if (fs.existsSync(absolutePath) && fs.lstatSync(absolutePath).isFile()) {
+      const content = fs.readFileSync(absolutePath, 'utf8').trim();
+      if (content) {
+        const capped =
+          content.length > 4000 ? `${content.slice(0, 4000)}\n... [truncated]` : content;
+        sections.push('', 'Workspace BRUKK.md Rules:', capped);
+      }
+    }
+  } catch {
+    // Ignore missing or ignored BRUKK.md
+  }
 
   try {
     const { absolutePath } = resolveSafePath('AGENTS.md');
@@ -193,7 +212,11 @@ function compactMessages(
   });
 }
 
-function buildSystemPrompt(mode: AgentMode, skills: SkillSummary[]): string {
+function buildSystemPrompt(
+  mode: AgentMode,
+  skills: SkillSummary[],
+  globalRules: string,
+): string {
   const root = getWorkspaceRoot();
   const base = [
     `You are Agent Brukk, a local-first AI coding assistant operating on workspace: ${root}`,
@@ -204,7 +227,7 @@ function buildSystemPrompt(mode: AgentMode, skills: SkillSummary[]): string {
           'Shell environment is Windows: use Windows-compatible commands (e.g. dir, type, findstr, node, npm) and NEVER use POSIX-only utilities like tail, head, grep, cat, ls, or rm -rf.',
         ]
       : []),
-    ...loadProjectContextSummary(),
+    ...loadProjectContextSummary(globalRules),
   ];
 
   if (skills.length > 0) {
@@ -246,13 +269,39 @@ function safeParseArgs(raw: string): unknown {
   }
 }
 
+function extractPinnedFileContext(prompt: string): string | null {
+  const matches = Array.from(prompt.matchAll(/(?:^|\s)@([a-zA-Z0-9_./\\-]+\.[a-zA-Z0-9]+)/g)).map(
+    (m) => m[1],
+  );
+  if (matches.length === 0) return null;
+
+  const unique = Array.from(new Set(matches)).slice(0, 3);
+  const blocks: string[] = [];
+
+  for (const rel of unique) {
+    try {
+      const { absolutePath, relativePath } = resolveSafePath(rel);
+      if (!fs.existsSync(absolutePath) || !fs.lstatSync(absolutePath).isFile()) continue;
+      const raw = fs.readFileSync(absolutePath, 'utf8');
+      if (raw.includes('\0')) continue;
+      const capped = raw.length > 4000 ? `${raw.slice(0, 4000)}\n... [truncated]` : raw;
+      blocks.push(`--- @${relativePath} ---\n${capped}`);
+    } catch {
+      // Ignore invalid or ignored @file mentions
+    }
+  }
+
+  return blocks.length > 0 ? `Pinned @file context:\n\n${blocks.join('\n\n')}` : null;
+}
+
 export async function runAgentLoop(
   input: RunAgentLoopInput,
   emit: (event: AgentEvent) => void,
 ): Promise<{ runId: string; stepsUsed: number; finalStatus: 'completed' | 'max_steps' | 'aborted' | 'error' }> {
+  const settings = getSettings();
   const maxSteps = Math.min(
-    Math.max(input.maxSteps ?? (input.mode === 'build' ? 25 : 15), 1),
-    30,
+    Math.max(input.maxSteps ?? (input.mode === 'build' ? settings.maxSteps : Math.min(settings.maxSteps, 15)), 1),
+    40,
   );
   const role: TaskRole = input.mode === 'plan' ? 'architect' : 'code';
   await mcpManager.ensureInitialized();
@@ -261,7 +310,11 @@ export async function runAgentLoop(
   const slashSkills = extractSlashSkills(input.prompt, availableSkills);
   const tracer = new RunTracer(input.mode, getWorkspaceRoot());
   const checkpoint =
-    input.mode === 'build' ? new CheckpointRecorder(getWorkspaceRoot()) : undefined;
+    input.mode === 'build' && settings.autoCheckpoint
+      ? new CheckpointRecorder(getWorkspaceRoot())
+      : undefined;
+  const autoApproveCommands =
+    input.autoApproveCommands || settings.autonomyMode === 'turbo';
 
   const preloadedSkillMessages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [];
   for (const s of slashSkills) {
@@ -295,9 +348,11 @@ export async function runAgentLoop(
     }
   }
 
+  const pinnedContext = extractPinnedFileContext(input.prompt);
   const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
-    { role: 'system', content: buildSystemPrompt(input.mode, availableSkills) },
+    { role: 'system', content: buildSystemPrompt(input.mode, availableSkills, settings.globalRules) },
     ...preloadedSkillMessages,
+    ...(pinnedContext ? [{ role: 'user' as const, content: pinnedContext }] : []),
     ...(input.history ?? []).slice(-12).map((m) => ({
       role: m.role,
       content: m.content,
@@ -338,7 +393,7 @@ export async function runAgentLoop(
         tools,
         temperature: input.mode === 'plan' ? 0.2 : 0.1,
         maxTokens: 4096,
-        preferredModelKey: stickyModelKey,
+        preferredModelKey: settings.stickyModel ? stickyModelKey : undefined,
         signal: input.signal,
         onWait: (info) => {
           emit({
@@ -459,7 +514,7 @@ export async function runAgentLoop(
         const result = await executeModeGatedTool(input.mode, tc.function.name, args, {
           signal: input.signal,
           checkpoint,
-          autoApproveCommands: input.autoApproveCommands,
+          autoApproveCommands,
           onApprovalRequired: (info) => {
             emit({
               type: 'approval_required',

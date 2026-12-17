@@ -1,7 +1,9 @@
 import type {
   AgentEvent,
   AgentMode,
+  AppSettings,
   FileTreeNode,
+  GitStatusResponse,
   McpStatusResponse,
   ProviderId,
   ProvidersResponse,
@@ -201,6 +203,76 @@ export async function fetchMcpStatus(): Promise<McpStatusResponse> {
 export async function reloadMcpServers(): Promise<McpStatusResponse> {
   const res = await apiFetch('/api/mcp/reload', { method: 'POST' });
   return parseJson<McpStatusResponse>(res);
+}
+
+export async function fetchSettings(): Promise<{ settings: AppSettings }> {
+  const res = await apiFetch('/api/settings');
+  return parseJson<{ settings: AppSettings }>(res);
+}
+
+export async function updateSettingsApi(
+  patch: Partial<AppSettings>,
+): Promise<{ settings: AppSettings }> {
+  const res = await apiFetch('/api/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  return parseJson<{ settings: AppSettings }>(res);
+}
+
+export async function fetchMcpConfig(): Promise<{ config: unknown; path: string }> {
+  const res = await apiFetch('/api/config/mcp');
+  return parseJson<{ config: unknown; path: string }>(res);
+}
+
+export async function saveMcpConfig(
+  config: unknown,
+): Promise<{ config: unknown; status: McpStatusResponse }> {
+  const res = await apiFetch('/api/config/mcp', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(config),
+  });
+  return parseJson<{ config: unknown; status: McpStatusResponse }>(res);
+}
+
+export async function fetchHooksConfig(): Promise<{ config: unknown; path: string }> {
+  const res = await apiFetch('/api/config/hooks');
+  return parseJson<{ config: unknown; path: string }>(res);
+}
+
+export async function saveHooksConfig(config: unknown): Promise<{ config: unknown }> {
+  const res = await apiFetch('/api/config/hooks', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(config),
+  });
+  return parseJson<{ config: unknown }>(res);
+}
+
+export async function fetchRulesConfig(
+  workspace?: string,
+): Promise<{ content: string; path: string }> {
+  const qs = workspace ? `?workspace=${encodeURIComponent(workspace)}` : '';
+  const res = await apiFetch(`/api/config/rules${qs}`);
+  return parseJson<{ content: string; path: string }>(res);
+}
+
+export async function saveRulesConfig(
+  content: string,
+): Promise<{ content: string; path: string }> {
+  const res = await apiFetch('/api/config/rules', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  });
+  return parseJson<{ content: string; path: string }>(res);
+}
+
+export async function fetchGitStatus(): Promise<GitStatusResponse> {
+  const res = await apiFetch('/api/git/status');
+  return parseJson<GitStatusResponse>(res);
 }
 
 export async function streamAgentRun(
