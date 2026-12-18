@@ -4,6 +4,7 @@ import type {
   AppSettings,
   FileTreeNode,
   GitStatusResponse,
+  ImageAttachment,
   McpStatusResponse,
   ProviderId,
   ProvidersResponse,
@@ -280,6 +281,7 @@ export async function streamAgentRun(
     prompt: string;
     mode: AgentMode;
     maxSteps?: number;
+    images?: ImageAttachment[];
     history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   },
   onEvent: (event: AgentEvent) => void,

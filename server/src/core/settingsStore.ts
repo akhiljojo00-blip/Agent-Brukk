@@ -16,6 +16,7 @@ export const SettingsSchema = z.object({
   globalRules: z.string().max(4000).default(''),
   themeAccent: z.enum(['gold', 'sapphire', 'emerald']).default('gold'),
   uiDensity: z.enum(['comfortable', 'compact']).default('comfortable'),
+  responseStyle: z.enum(['concise', 'balanced', 'detailed']).default('concise'),
 });
 
 export type AppSettings = z.infer<typeof SettingsSchema>;

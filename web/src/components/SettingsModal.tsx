@@ -31,6 +31,7 @@ import type {
   McpStatusResponse,
   ProviderId,
   ProviderInfo,
+  ResponseStyle,
   ThemeAccent,
   UiDensity,
 } from '../types';
@@ -402,6 +403,26 @@ export function SettingsModal({
                 </label>
               </div>
 
+              <div className="rounded-md border border-[#242C37] bg-[#0B0E12] p-4">
+                <p className="text-xs font-semibold text-[#E6EDF3]">Response Style</p>
+                <div className="mt-2.5 grid grid-cols-3 gap-2">
+                  {(['concise', 'balanced', 'detailed'] as ResponseStyle[]).map((style) => (
+                    <button
+                      key={style}
+                      type="button"
+                      onClick={() => setDraft((d) => ({ ...d, responseStyle: style }))}
+                      className={`rounded-md border px-2.5 py-1.5 text-xs font-medium capitalize transition ${
+                        draft.responseStyle === style
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[#E6EDF3]'
+                          : 'border-[#242C37] bg-[#13171D] text-[#8B949E]'
+                      }`}
+                    >
+                      {style}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               <div className="flex items-center justify-between pt-2">
                 {settingsMsg ? (
                   <span
@@ -424,6 +445,7 @@ export function SettingsModal({
                       rateLimitCooldownSec: draft.rateLimitCooldownSec,
                       autoCheckpoint: draft.autoCheckpoint,
                       stickyModel: draft.stickyModel,
+                      responseStyle: draft.responseStyle,
                     })
                   }
                   className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-4 py-1.5 text-xs font-semibold text-[#0B0E12] transition hover:bg-[var(--accent-hover)] disabled:opacity-50"

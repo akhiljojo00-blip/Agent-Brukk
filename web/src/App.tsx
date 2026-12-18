@@ -5,13 +5,17 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ExternalLink,
   FileText,
   Flame,
   FolderTree,
   GitBranch,
+  Globe,
+  ImagePlus,
   KeyRound,
   Loader2,
   MessageSquare,
+  Monitor,
   Plug,
   Plus,
   RefreshCw,
@@ -21,8 +25,10 @@ import {
   Settings,
   Shield,
   ShieldAlert,
+  Smartphone,
   Sparkles,
   Square,
+  Target,
   Terminal,
   Wrench,
   X,
@@ -57,6 +63,7 @@ import type {
   AppSettings,
   FileTreeNode,
   GitStatusResponse,
+  ImageAttachment,
   McpServerStatus,
   ProviderInfo,
   SavedPlan,
@@ -70,7 +77,22 @@ import type {
 } from './types';
 
 type StreamItem =
-  | { id: string; kind: 'user'; content: string; mode: AgentMode; timestamp: string }
+  | {
+      id: string;
+      kind: 'user';
+      content: string;
+      mode: AgentMode;
+      timestamp: string;
+      images?: ImageAttachment[];
+    }
+  | {
+      id: string;
+      kind: 'goal';
+      goal: string;
+      status: 'active' | 'achieved' | 'failed';
+      step: number;
+      note?: string;
+    }
   | {
       id: string;
       kind: 'tool';
@@ -121,7 +143,7 @@ type StreamItem =
   | { id: string; kind: 'failover'; message: string }
   | { id: string; kind: 'error'; error: string };
 
-type RightTab = 'plan' | 'terminal' | 'telemetry';
+type RightTab = 'plan' | 'terminal' | 'telemetry' | 'preview';
 type MobilePane = 'chat' | 'files' | 'inspect';
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -133,6 +155,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   globalRules: '',
   themeAccent: 'gold',
   uiDensity: 'comfortable',
+  responseStyle: 'concise',
 };
 
 function flattenFilePaths(nodes: FileTreeNode[]): string[] {
@@ -161,6 +184,18 @@ export function App() {
   const [mobilePane, setMobilePane] = useState<MobilePane>('chat');
   const [mentionIndex, setMentionIndex] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
+
+  // Vision attachments
+  const [attachedImages, setAttachedImages] = useState<ImageAttachment[]>([]);
+  const [imageError, setImageError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Live Preview pane
+  const [previewUrlInput, setPreviewUrlInput] = useState('http://localhost:5173');
+  const [previewUrl, setPreviewUrl] = useState('http://localhost:5173');
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewViewport, setPreviewViewport] = useState<'desktop' | 'mobile'>('desktop');
+  const [previewKey, setPreviewKey] = useState(0);
 
   // Workspace & Mode
   const [workspaceInput, setWorkspaceInput] = useState('');
@@ -338,7 +373,7 @@ export function App() {
   }
 
   const executeAgentTurn = useCallback(
-    async (userPrompt: string, targetMode: AgentMode) => {
+    async (userPrompt: string, targetMode: AgentMode, images: ImageAttachment[] = []) => {
       if (running) return;
       const trimmed = userPrompt.trim();
       if (!trimmed) return;
@@ -367,6 +402,7 @@ export function App() {
           content: trimmed,
           mode: targetMode,
           timestamp: new Date().toLocaleTimeString(),
+          ...(images.length > 0 ? { images } : {}),
         },
       ]);
 
@@ -377,6 +413,7 @@ export function App() {
             prompt: trimmed,
             mode: targetMode,
             maxSteps: targetMode === 'build' ? settings.maxSteps : Math.min(settings.maxSteps, 15),
+            ...(images.length > 0 ? { images } : {}),
             history,
           },
           (event) => {
@@ -575,6 +612,33 @@ export function App() {
                 ]);
                 break;
 
+              case 'goal_status':
+                setStreamItems((prev) => {
+                  const existingIdx = [...prev]
+                    .reverse()
+                    .findIndex((s) => s.kind === 'goal' && s.goal === event.goal);
+                  if (existingIdx !== -1 && event.status !== 'active') {
+                    const realIdx = prev.length - 1 - existingIdx;
+                    return prev.map((s, idx) =>
+                      idx === realIdx && s.kind === 'goal'
+                        ? { ...s, status: event.status, step: event.step, note: event.note }
+                        : s,
+                    );
+                  }
+                  return [
+                    ...prev,
+                    {
+                      id: crypto.randomUUID(),
+                      kind: 'goal',
+                      goal: event.goal,
+                      status: event.status,
+                      step: event.step,
+                      note: event.note,
+                    },
+                  ];
+                });
+                break;
+
               case 'done':
                 setThinkingLabel(null);
                 if ((event.mode ?? targetMode) === 'build') {
@@ -683,12 +747,39 @@ export function App() {
     setSlashIndex(0);
   }
 
+  function handleImageFiles(files: FileList | File[]) {
+    setImageError(null);
+    const list = Array.from(files);
+    for (const file of list) {
+      if (!/^image\/(png|jpeg|webp)$/i.test(file.type)) {
+        setImageError('Only PNG, JPG, and WebP images are supported.');
+        continue;
+      }
+      if (file.size > 4 * 1024 * 1024) {
+        setImageError(`"${file.name}" exceeds the 4MB limit.`);
+        continue;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+        if (!dataUrl) return;
+        setAttachedImages((prev) =>
+          prev.length >= 3 ? prev : [...prev, { dataUrl, name: file.name || 'screenshot.png' }],
+        );
+      };
+      reader.readAsDataURL(file);
+    }
+  }
+
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!prompt.trim() || running) return;
     const text = prompt;
+    const imgs = attachedImages;
     setPrompt('');
-    void executeAgentTurn(text, mode);
+    setAttachedImages([]);
+    setImageError(null);
+    void executeAgentTurn(text, mode, imgs);
   }
 
   function handleApproveAndBuild(plan: SavedPlan) {
@@ -1098,7 +1189,42 @@ export function App() {
                           <span className="font-mono text-[#E58A3C]">you · {item.mode}</span>
                           <span>{item.timestamp}</span>
                         </div>
+                        {item.images && item.images.length > 0 && (
+                          <div className="mb-2 flex flex-wrap gap-2">
+                            {item.images.map((img, i) => (
+                              <img
+                                key={i}
+                                src={img.dataUrl}
+                                alt={img.name}
+                                className="h-16 w-16 rounded border border-[#242C37] object-cover"
+                              />
+                            ))}
+                          </div>
+                        )}
                         <p className="text-sm text-[#E6EDF3]">{item.content}</p>
+                      </div>
+                    );
+                  }
+
+                  if (item.kind === 'goal') {
+                    return (
+                      <div
+                        key={item.id}
+                        className={`flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-xs ${
+                          item.status === 'achieved'
+                            ? 'border-[#34D399]/50 bg-[#34D399]/10 text-[#34D399]'
+                            : item.status === 'failed'
+                              ? 'border-[#F87171]/50 bg-[#F87171]/10 text-[#F87171]'
+                              : 'border-[var(--accent)]/50 bg-[var(--accent-soft)] text-[var(--accent)]'
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-2 font-medium">
+                          <Target className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">/goal: {item.goal}</span>
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] uppercase">
+                          {item.status === 'active' ? 'Auto-Iterating' : item.status}
+                        </span>
                       </div>
                     );
                   }
@@ -1419,7 +1545,56 @@ export function App() {
             onSubmit={handleSubmit}
             className="relative border-t border-[#242C37] bg-[#13171D] p-3 sm:px-4"
           >
+            {(attachedImages.length > 0 || imageError) && (
+              <div className="mx-auto mb-2 flex max-w-3xl flex-wrap items-center gap-2">
+                {attachedImages.map((img, idx) => (
+                  <div
+                    key={idx}
+                    className="flex items-center gap-1.5 rounded border border-[#242C37] bg-[#0D1014] py-1 pr-1.5 pl-1 text-[11px] text-[#C9D1D9]"
+                  >
+                    <img
+                      src={img.dataUrl}
+                      alt={img.name}
+                      className="h-6 w-6 rounded object-cover"
+                    />
+                    <span className="max-w-28 truncate font-mono">{img.name}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setAttachedImages((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                      className="rounded p-0.5 text-[#8B949E] hover:text-[#F87171]"
+                      aria-label="Remove image"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                ))}
+                {imageError && <span className="text-xs text-[#F87171]">{imageError}</span>}
+              </div>
+            )}
+
             <div className="relative mx-auto flex max-w-3xl items-end gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files) handleImageFiles(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                disabled={running || attachedImages.length >= 3}
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md border border-[#242C37] bg-[#0D1014] text-[#8B949E] transition hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50"
+                title="Attach screenshot (PNG/JPG/WebP, max 4MB, or Ctrl+V)"
+              >
+                <ImagePlus className="h-4 w-4" />
+              </button>
               {slashMatches.length > 0 && !running && (
                 <div className="absolute bottom-full left-0 z-20 mb-2 w-full max-w-md overflow-hidden rounded-md border border-[#242C37] bg-[#13171D] shadow-xl">
                   <div className="border-b border-[#242C37] px-3 py-1.5 text-[10px] font-medium text-[#8B949E]">
@@ -1478,6 +1653,16 @@ export function App() {
               <textarea
                 rows={2}
                 value={prompt}
+                onPaste={(e) => {
+                  const files = e.clipboardData?.files;
+                  if (files && files.length > 0) {
+                    const imgs = Array.from(files).filter((f) => f.type.startsWith('image/'));
+                    if (imgs.length > 0) {
+                      e.preventDefault();
+                      handleImageFiles(imgs);
+                    }
+                  }
+                }}
                 onChange={(e) => {
                   setPrompt(e.target.value);
                   setSlashIndex(0);
@@ -1562,48 +1747,60 @@ export function App() {
           </form>
         </main>
 
-        {/* Right Pane: PLAN.md | Terminal Output | Router Telemetry */}
+        {/* Right Pane: PLAN.md | Terminal | Router | Preview */}
         <aside
           className={`${
             mobilePane === 'inspect' ? 'flex w-full' : 'hidden'
-          } shrink-0 flex-col border-l border-[#242C37] bg-[#13171D] lg:flex lg:w-84`}
+          } shrink-0 flex-col border-l border-[#242C37] bg-[#13171D] lg:flex lg:w-96`}
         >
-          <div className="grid grid-cols-3 border-b border-[#242C37] text-xs font-medium">
+          <div className="grid grid-cols-4 border-b border-[#242C37] text-[11px] font-medium">
             <button
               type="button"
               onClick={() => setRightTab('plan')}
-              className={`flex items-center justify-center gap-1.5 border-b-2 py-2.5 transition ${
+              className={`flex items-center justify-center gap-1 border-b-2 py-2.5 transition ${
                 rightTab === 'plan'
-                  ? 'border-[#E58A3C] text-[#E6EDF3]'
+                  ? 'border-[var(--accent)] text-[#E6EDF3]'
                   : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
               }`}
             >
               <FileText className="h-3.5 w-3.5" />
-              PLAN.md
+              PLAN
             </button>
             <button
               type="button"
               onClick={() => setRightTab('terminal')}
-              className={`flex items-center justify-center gap-1.5 border-b-2 py-2.5 transition ${
+              className={`flex items-center justify-center gap-1 border-b-2 py-2.5 transition ${
                 rightTab === 'terminal'
-                  ? 'border-[#E58A3C] text-[#E6EDF3]'
+                  ? 'border-[var(--accent)] text-[#E6EDF3]'
                   : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
               }`}
             >
               <Terminal className="h-3.5 w-3.5" />
-              Terminal
+              Term
             </button>
             <button
               type="button"
               onClick={() => setRightTab('telemetry')}
-              className={`flex items-center justify-center gap-1.5 border-b-2 py-2.5 transition ${
+              className={`flex items-center justify-center gap-1 border-b-2 py-2.5 transition ${
                 rightTab === 'telemetry'
-                  ? 'border-[#E58A3C] text-[#E6EDF3]'
+                  ? 'border-[var(--accent)] text-[#E6EDF3]'
                   : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
               }`}
             >
               <Activity className="h-3.5 w-3.5" />
               Router
+            </button>
+            <button
+              type="button"
+              onClick={() => setRightTab('preview')}
+              className={`flex items-center justify-center gap-1 border-b-2 py-2.5 transition ${
+                rightTab === 'preview'
+                  ? 'border-[var(--accent)] text-[#E6EDF3]'
+                  : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
+              }`}
+            >
+              <Globe className="h-3.5 w-3.5" />
+              Preview
             </button>
           </div>
 
@@ -1794,6 +1991,87 @@ export function App() {
                       })}
                     </div>
                   )}
+                </div>
+              </div>
+            )}
+
+            {rightTab === 'preview' && (
+              <div className="flex h-full flex-col gap-2.5">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    setPreviewError(null);
+                    try {
+                      const u = new URL(previewUrlInput.trim());
+                      if (
+                        u.protocol !== 'http:' ||
+                        (u.hostname !== 'localhost' && u.hostname !== '127.0.0.1')
+                      ) {
+                        setPreviewError('Only http://localhost:<port> or http://127.0.0.1:<port> URLs are allowed.');
+                        return;
+                      }
+                      setPreviewUrl(u.toString());
+                      setPreviewKey((k) => k + 1);
+                    } catch {
+                      setPreviewError('Enter a valid local URL (e.g. http://localhost:5173).');
+                    }
+                  }}
+                  className="flex items-center gap-1.5"
+                >
+                  <input
+                    type="text"
+                    value={previewUrlInput}
+                    onChange={(e) => setPreviewUrlInput(e.target.value)}
+                    placeholder="http://localhost:5173"
+                    className="min-w-0 flex-1 rounded border border-[#242C37] bg-[#0B0E12] px-2 py-1 font-mono text-[11px] text-[#E6EDF3] focus:border-[var(--accent)] focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setPreviewKey((k) => k + 1)}
+                    className="rounded border border-[#242C37] bg-[#1A2028] p-1.5 text-[#8B949E] hover:text-[#E6EDF3]"
+                    title="Reload preview"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  </button>
+                  <a
+                    href={previewUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="rounded border border-[#242C37] bg-[#1A2028] p-1.5 text-[#8B949E] hover:text-[#E6EDF3]"
+                    title="Open in new tab"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPreviewViewport((v) => (v === 'desktop' ? 'mobile' : 'desktop'))
+                    }
+                    className="rounded border border-[#242C37] bg-[#1A2028] p-1.5 text-[var(--accent)]"
+                    title={previewViewport === 'desktop' ? 'Switch to Mobile (390px)' : 'Switch to Desktop (100%)'}
+                  >
+                    {previewViewport === 'desktop' ? (
+                      <Smartphone className="h-3.5 w-3.5" />
+                    ) : (
+                      <Monitor className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </form>
+
+                {previewError && <p className="text-[11px] text-[#F87171]">{previewError}</p>}
+
+                <div className="flex flex-1 justify-center overflow-hidden rounded-md border border-[#242C37] bg-[#0B0E12]">
+                  <iframe
+                    key={previewKey}
+                    src={previewUrl}
+                    title="Agent Brukk Live Preview"
+                    sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+                    style={{
+                      width: previewViewport === 'mobile' ? '390px' : '100%',
+                      height: '100%',
+                    }}
+                    className="border-0 bg-white transition-all"
+                  />
                 </div>
               </div>
             )}

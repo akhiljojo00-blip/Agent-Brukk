@@ -47,6 +47,7 @@ export interface FailoverAttempt {
 export interface RouteCompletionInput {
   role: TaskRole;
   requireTools: boolean;
+  requireVision?: boolean;
   messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[];
   tools?: OpenAI.Chat.Completions.ChatCompletionTool[];
   temperature?: number;
@@ -193,12 +194,14 @@ export class SmartModelRouter {
     role: TaskRole,
     requireTools: boolean,
     preferredModelKey?: string,
+    requireVision = false,
   ): ModelDefinition[] {
     this.pruneExpiredCooldowns();
 
     return MODEL_CATALOG.filter((model) => {
       if (!model.roles.includes(role)) return false;
       if (requireTools && !model.supportsTools) return false;
+      if (requireVision && !model.supportsVision) return false;
 
       const cred = getProviderCredential(model.providerId);
       if (!cred) return false;
@@ -220,7 +223,11 @@ export class SmartModelRouter {
     });
   }
 
-  private findShortestTransientWaitMs(role: TaskRole, requireTools: boolean): number | null {
+  private findShortestTransientWaitMs(
+    role: TaskRole,
+    requireTools: boolean,
+    requireVision = false,
+  ): number | null {
     this.pruneExpiredCooldowns();
     const now = Date.now();
     let shortest: number | null = null;
@@ -228,6 +235,7 @@ export class SmartModelRouter {
     for (const model of MODEL_CATALOG) {
       if (!model.roles.includes(role)) continue;
       if (requireTools && !model.supportsTools) continue;
+      if (requireVision && !model.supportsVision) continue;
       if (!getProviderCredential(model.providerId)) continue;
 
       const cd = this.cooldowns.get(this.modelKey(model.providerId, model.id));
@@ -264,10 +272,15 @@ export class SmartModelRouter {
         input.role,
         input.requireTools,
         input.preferredModelKey,
+        input.requireVision ?? false,
       );
 
       if (candidates.length === 0) {
-        const shortestWait = this.findShortestTransientWaitMs(input.role, input.requireTools);
+        const shortestWait = this.findShortestTransientWaitMs(
+          input.role,
+          input.requireTools,
+          input.requireVision ?? false,
+        );
         if (shortestWait !== null && shortestWait <= MAX_WAIT_CYCLE_MS && waitCycle < MAX_WAIT_CYCLES) {
           const waitMs = shortestWait + 1000;
           input.onWait?.({
@@ -369,7 +382,11 @@ export class SmartModelRouter {
       }
 
       // All candidates tried in this cycle failed; check if we can wait for a transient cooldown
-      const shortestWait = this.findShortestTransientWaitMs(input.role, input.requireTools);
+      const shortestWait = this.findShortestTransientWaitMs(
+        input.role,
+        input.requireTools,
+        input.requireVision ?? false,
+      );
       if (shortestWait !== null && shortestWait <= MAX_WAIT_CYCLE_MS && waitCycle < MAX_WAIT_CYCLES) {
         const waitMs = shortestWait + 1000;
         input.onWait?.({

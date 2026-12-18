@@ -130,6 +130,13 @@ export type AgentEvent =
       references: string[];
     }
   | { type: 'message'; content: string; providerId: ProviderId; modelId: string }
+  | {
+      type: 'goal_status';
+      goal: string;
+      status: 'active' | 'achieved' | 'failed';
+      step: number;
+      note?: string;
+    }
   | { type: 'error'; error: string }
   | {
       type: 'done';
@@ -205,6 +212,12 @@ export interface McpStatusResponse {
 export type AutonomyMode = 'standard' | 'turbo';
 export type ThemeAccent = 'gold' | 'sapphire' | 'emerald';
 export type UiDensity = 'comfortable' | 'compact';
+export type ResponseStyle = 'concise' | 'balanced' | 'detailed';
+
+export interface ImageAttachment {
+  dataUrl: string;
+  name: string;
+}
 
 export interface AppSettings {
   autonomyMode: AutonomyMode;
@@ -215,6 +228,7 @@ export interface AppSettings {
   globalRules: string;
   themeAccent: ThemeAccent;
   uiDensity: UiDensity;
+  responseStyle: ResponseStyle;
 }
 
 export interface GitStatusResponse {

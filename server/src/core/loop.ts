@@ -103,6 +103,13 @@ export type AgentEvent =
       command: string;
       cwd: string;
     }
+  | {
+      type: 'goal_status';
+      goal: string;
+      status: 'active' | 'achieved' | 'failed';
+      step: number;
+      note?: string;
+    }
   | { type: 'error'; error: string }
   | {
       type: 'done';
@@ -119,11 +126,17 @@ export interface ChatTurnInput {
   content: string;
 }
 
+export interface ImageAttachmentInput {
+  dataUrl: string;
+  name?: string;
+}
+
 export interface RunAgentLoopInput {
   prompt: string;
   mode: AgentMode;
   maxSteps?: number;
   history?: ChatTurnInput[];
+  images?: ImageAttachmentInput[];
   signal?: AbortSignal;
   autoApproveCommands?: boolean;
 }
@@ -188,7 +201,8 @@ function loadProjectContextSummary(globalRules: string): string[] {
 }
 
 function isVerificationCommand(command: string): boolean {
-  return /\b(tsc|typecheck|build|test|lint|check|pytest|cargo|vitest|jest)\b/i.test(command);
+  return /\b(tsc|typecheck|build|test|lint|check|pytest|cargo|vitest|jest)\b/i.test(command) ||
+    /^(python3?|node)\s+[^\s;|&]+\.(py|js|mjs|ts)\s*$/i.test(command.trim());
 }
 
 function isErrorToolOutput(content: string): boolean {
@@ -257,15 +271,36 @@ function buildSystemPrompt(
   mode: AgentMode,
   skills: SkillSummary[],
   globalRules: string,
+  responseStyle: 'concise' | 'balanced' | 'detailed',
+  goalText?: string | null,
 ): string {
   const root = getWorkspaceRoot();
+  const styleRule =
+    responseStyle === 'concise'
+      ? 'Response style: concise — keep explanations brief and direct.'
+      : responseStyle === 'detailed'
+        ? 'Response style: detailed — explain rationale and edge cases clearly.'
+        : 'Response style: balanced.';
+
   const base = [
     `You are Agent Brukk, a local-first AI coding assistant operating on workspace: ${root}`,
     `OS: ${process.platform}`,
-    'Never fabricate file contents or command results. Always inspect relevant files before proposing or making edits.',
+    '',
+    'Strict Scope & Proportionality Rule:',
+    '- User constraints always win: if the user asks for "short", "simple", "minimal", or "no comments", write the shortest idiomatic code that satisfies the request — NO unrequested classes, CLI parsers, error-handling boilerplate, docstrings, or extra files.',
+    '- Match complexity to the task: a 2-line script stays 2 lines; a full web app or game gets clean modular architecture.',
+    '- Never guess: read existing files before editing; never invent APIs or claim a build works without running verification.',
+    styleRule,
     ...(process.platform === 'win32'
       ? [
           'Shell environment is Windows: use Windows-compatible commands (e.g. dir, type, findstr, node, npm) and NEVER use POSIX-only utilities like tail, head, grep, cat, ls, or rm -rf.',
+        ]
+      : []),
+    ...(goalText
+      ? [
+          '',
+          `ACTIVE /goal CONDITION: ${goalText}`,
+          'Do not conclude until you have verified this goal passes with exit code 0.',
         ]
       : []),
     ...loadProjectContextSummary(globalRules),
@@ -391,21 +426,53 @@ export async function runAgentLoop(
     }
   }
 
-  const pinnedContext = extractPinnedFileContext(input.prompt);
+  const goalMatch = input.mode === 'build' ? input.prompt.trim().match(/^\/goal\s+([\s\S]+)$/i) : null;
+  const activeGoal = goalMatch ? goalMatch[1].trim() : null;
+  const effectivePrompt = activeGoal
+    ? `Achieve this verified goal: ${activeGoal}`
+    : input.prompt;
+
+  if (activeGoal) {
+    emit({ type: 'goal_status', goal: activeGoal, status: 'active', step: 0 });
+  }
+
+  const pinnedContext = extractPinnedFileContext(effectivePrompt);
+  const hasImages = Boolean(input.images && input.images.length > 0);
+  const userMessageContent: OpenAI.Chat.Completions.ChatCompletionUserMessageParam['content'] =
+    hasImages
+      ? [
+          { type: 'text', text: effectivePrompt },
+          ...(input.images ?? []).map((img) => ({
+            type: 'image_url' as const,
+            image_url: { url: img.dataUrl },
+          })),
+        ]
+      : effectivePrompt;
+
   const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
-    { role: 'system', content: buildSystemPrompt(input.mode, availableSkills, settings.globalRules) },
+    {
+      role: 'system',
+      content: buildSystemPrompt(
+        input.mode,
+        availableSkills,
+        settings.globalRules,
+        settings.responseStyle,
+        activeGoal,
+      ),
+    },
     ...preloadedSkillMessages,
     ...(pinnedContext ? [{ role: 'user' as const, content: pinnedContext }] : []),
     ...(input.history ?? []).slice(-12).map((m) => ({
       role: m.role,
       content: m.content,
     })),
-    { role: 'user', content: input.prompt },
+    { role: 'user', content: userMessageContent },
   ];
 
   let stepsUsed = 0;
   let dirtySinceLastVerify = false;
   let verificationNudged = false;
+  let goalRetries = 0;
   let stickyModelKey: string | undefined;
   const modifiedFiles = new Set<string>();
   let verificationPassed: boolean | null = null;
@@ -435,6 +502,7 @@ export async function runAgentLoop(
       const completion = await smartRouter.routeCompletion({
         role,
         requireTools: true,
+        requireVision: hasImages,
         messages: compactMessages(messages),
         tools,
         temperature: input.mode === 'plan' ? 0.2 : 0.1,
@@ -490,6 +558,22 @@ export async function runAgentLoop(
       if (completion.toolCalls.length === 0) {
         if (
           input.mode === 'build' &&
+          activeGoal &&
+          (dirtySinceLastVerify || verificationPassed !== true) &&
+          goalRetries < 3 &&
+          step < maxSteps
+        ) {
+          goalRetries++;
+          messages.push({ role: 'assistant', content: completion.content || '' });
+          messages.push({
+            role: 'system',
+            content: `Goal "${activeGoal}" is not yet verified passing. Fix any remaining issues and run the verification command via run_command until it exits 0.`,
+          });
+          continue;
+        }
+
+        if (
+          input.mode === 'build' &&
           dirtySinceLastVerify &&
           !verificationNudged &&
           step < maxSteps
@@ -505,6 +589,16 @@ export async function runAgentLoop(
               'You modified files since your last verification. Run the appropriate build/typecheck/test command now to verify your changes before concluding.',
           });
           continue;
+        }
+
+        if (activeGoal) {
+          const achieved = verificationPassed === true && !dirtySinceLastVerify;
+          emit({
+            type: 'goal_status',
+            goal: activeGoal,
+            status: achieved ? 'achieved' : 'failed',
+            step,
+          });
         }
 
         emit({
@@ -653,6 +747,15 @@ export async function runAgentLoop(
       }
     }
 
+    if (activeGoal) {
+      emit({
+        type: 'goal_status',
+        goal: activeGoal,
+        status: 'failed',
+        step: maxSteps,
+        note: 'Reached maxSteps limit',
+      });
+    }
     tracer.logRunEnd(maxSteps, 'max_steps');
     emit({
       type: 'done',

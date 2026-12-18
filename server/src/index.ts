@@ -71,7 +71,7 @@ app.use(
     allowedHeaders: ['Content-Type', 'Authorization', 'x-brukk-token', 'x-cinder-token'],
   }),
 );
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '8mb' }));
 
 if (ACCESS_TOKEN) {
   app.use('/api', (req, res, next) => {
@@ -139,6 +139,18 @@ const AgentRunSchema = z.object({
   prompt: z.string().trim().min(1, 'Prompt is required').max(32000),
   mode: z.enum(['plan', 'build']).default('plan'),
   maxSteps: z.number().int().min(1).max(40).optional(),
+  images: z
+    .array(
+      z.object({
+        dataUrl: z
+          .string()
+          .regex(/^data:image\/(png|jpeg|jpg|webp);base64,/i, 'Only PNG/JPG/WebP base64 images are supported')
+          .max(6_000_000, 'Image exceeds 4MB limit'),
+        name: z.string().max(120).optional(),
+      }),
+    )
+    .max(3)
+    .optional(),
   history: z
     .array(
       z.object({
@@ -481,6 +493,7 @@ app.post('/api/agent/run', async (req, res) => {
         prompt: parsed.data.prompt,
         mode: parsed.data.mode,
         maxSteps: parsed.data.maxSteps,
+        images: parsed.data.images,
         history: parsed.data.history,
         signal: abortController.signal,
       },

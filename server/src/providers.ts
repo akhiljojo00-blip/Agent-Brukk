@@ -20,6 +20,7 @@ export interface ModelDefinition {
   displayName: string;
   roles: TaskRole[];
   supportsTools: boolean;
+  supportsVision?: boolean;
   contextWindow: number;
   priority: number;
 }
@@ -81,6 +82,7 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     displayName: 'Gemini 3 Flash Preview',
     roles: ['code', 'fast', 'architect'],
     supportsTools: true,
+    supportsVision: true,
     contextWindow: 1000000,
     priority: 1,
   },
@@ -90,6 +92,7 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     displayName: 'Gemini 3.1 Pro Preview',
     roles: ['architect', 'code'],
     supportsTools: true,
+    supportsVision: true,
     contextWindow: 1000000,
     priority: 2,
   },
@@ -146,6 +149,7 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     displayName: 'Nemotron 3.5 Super 120B (NIM)',
     roles: ['architect', 'fast'],
     supportsTools: true,
+    supportsVision: true,
     contextWindow: 128000,
     priority: 3,
   },
@@ -156,6 +160,7 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     displayName: 'Gemma 4 31B IT (Free)',
     roles: ['architect', 'code', 'fast'],
     supportsTools: true,
+    supportsVision: true,
     contextWindow: 128000,
     priority: 5,
   },
