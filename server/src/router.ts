@@ -30,6 +30,7 @@ export interface CooldownEntry {
   providerId: ProviderId;
   modelId: string;
   until: number;
+  failedAt: number;
   statusCode: number;
   transient: boolean;
   reason: string;
@@ -171,6 +172,7 @@ export class SmartModelRouter {
       providerId,
       modelId,
       until: Date.now() + duration,
+      failedAt: Date.now(),
       statusCode,
       transient,
       reason,
@@ -250,8 +252,31 @@ export class SmartModelRouter {
     return shortest;
   }
 
+  private getLeastRecentlyFailedVisionCandidate(
+    role: TaskRole,
+    requireTools: boolean,
+  ): ModelDefinition | null {
+    let best: { model: ModelDefinition; failedAt: number } | null = null;
+    for (const model of MODEL_CATALOG) {
+      if (!model.roles.includes(role)) continue;
+      if (requireTools && !model.supportsTools) continue;
+      if (!model.supportsVision) continue;
+      if (!getProviderCredential(model.providerId)) continue;
+
+      const cd = this.cooldowns.get(this.modelKey(model.providerId, model.id));
+      if (!cd) continue;
+      if (cd.statusCode === 401 || cd.statusCode === 404 || cd.statusCode === 410) continue;
+
+      if (!best || cd.failedAt < best.failedAt) {
+        best = { model, failedAt: cd.failedAt };
+      }
+    }
+    return best?.model ?? null;
+  }
+
   public async routeCompletion(input: RouteCompletionInput): Promise<RouteCompletionOutput> {
     const trace: FailoverAttempt[] = [];
+    let retriedStaleVision = false;
     const basePayload: Omit<OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming, 'model'> = {
       messages: input.messages,
       temperature: input.temperature ?? 0.2,
@@ -268,12 +293,25 @@ export class SmartModelRouter {
         throw err;
       }
 
-      const candidates = this.getCandidates(
+      let candidates = this.getCandidates(
         input.role,
         input.requireTools,
         input.preferredModelKey,
         input.requireVision ?? false,
       );
+
+      if (candidates.length === 0) {
+        if (input.requireVision && !retriedStaleVision) {
+          const fallbackVision = this.getLeastRecentlyFailedVisionCandidate(
+            input.role,
+            input.requireTools,
+          );
+          if (fallbackVision) {
+            retriedStaleVision = true;
+            candidates = [fallbackVision];
+          }
+        }
+      }
 
       if (candidates.length === 0) {
         const shortestWait = this.findShortestTransientWaitMs(
