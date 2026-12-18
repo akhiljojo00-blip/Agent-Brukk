@@ -1,4 +1,10 @@
-export type ProviderId = 'google' | 'nvidia' | 'groq' | 'openrouter' | 'ollama';
+export type ProviderId =
+  | 'google'
+  | 'nvidia'
+  | 'groq'
+  | 'openrouter'
+  | 'huggingface'
+  | 'ollama';
 export type TaskRole = 'architect' | 'code' | 'fast';
 export type AgentMode = 'plan' | 'build';
 export type SkillSource = 'built-in' | 'global' | 'project';

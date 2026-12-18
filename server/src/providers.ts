@@ -1,6 +1,12 @@
 import OpenAI from 'openai';
 
-export type ProviderId = 'google' | 'nvidia' | 'groq' | 'openrouter' | 'ollama';
+export type ProviderId =
+  | 'google'
+  | 'nvidia'
+  | 'groq'
+  | 'openrouter'
+  | 'huggingface'
+  | 'ollama';
 export type TaskRole = 'architect' | 'code' | 'fast';
 
 export interface ProviderDefinition {
@@ -61,6 +67,15 @@ export const PROVIDERS: Record<ProviderId, ProviderDefinition> = {
     requiresKey: true,
     keyPlaceholder: 'nvapi-...',
     docsUrl: 'https://build.nvidia.com/',
+  },
+  huggingface: {
+    id: 'huggingface',
+    name: 'Hugging Face',
+    description: 'Hugging Face Inference Providers (DeepSeek, Qwen, Gemma via router)',
+    baseURL: 'https://router.huggingface.co/v1',
+    requiresKey: true,
+    keyPlaceholder: 'hf_...',
+    docsUrl: 'https://huggingface.co/settings/tokens',
   },
   ollama: {
     id: 'ollama',
@@ -184,6 +199,46 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     supportsVision: true,
     contextWindow: 128000,
     priority: 5,
+  },
+  // Hugging Face Inference Providers
+  {
+    id: 'deepseek-ai/DeepSeek-V4.1-Flash',
+    providerId: 'huggingface',
+    displayName: 'DeepSeek V4.1 Flash (HF)',
+    roles: ['architect', 'code'],
+    supportsTools: true,
+    supportsVision: true,
+    contextWindow: 128000,
+    priority: 3,
+  },
+  {
+    id: 'Qwen/Qwen4-35B-A3B',
+    providerId: 'huggingface',
+    displayName: 'Qwen4 35B A3B (HF)',
+    roles: ['code', 'fast'],
+    supportsTools: true,
+    contextWindow: 128000,
+    priority: 3,
+  },
+  {
+    id: 'Qwen/Qwen3.8-27B',
+    providerId: 'huggingface',
+    displayName: 'Qwen3.8 27B (HF)',
+    roles: ['code', 'fast'],
+    supportsTools: true,
+    supportsVision: true,
+    contextWindow: 128000,
+    priority: 3,
+  },
+  {
+    id: 'google/gemma-4-31b-it',
+    providerId: 'huggingface',
+    displayName: 'Gemma 4 31B IT (HF)',
+    roles: ['architect', 'code', 'fast'],
+    supportsTools: true,
+    supportsVision: true,
+    contextWindow: 128000,
+    priority: 4,
   },
   {
     id: 'z-ai/glm-5.3:free',

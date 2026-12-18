@@ -21,6 +21,7 @@ const PROVIDER_PRIORITY: Record<ProviderId, number> = {
   google: 1,
   groq: 2,
   nvidia: 3,
+  huggingface: 3,
   openrouter: 5,
   ollama: 6,
 };

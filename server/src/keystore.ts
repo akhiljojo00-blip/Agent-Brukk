@@ -111,8 +111,12 @@ export function maskSecret(secret: string): string {
 export function getProviderCredential(providerId: string): string | null {
   const store = readStore();
   const record = store[providerId];
-  if (!record) return null;
-  return decryptValue(record);
+  if (record) return decryptValue(record);
+  if (providerId === 'huggingface') {
+    const envToken = process.env.HF_TOKEN?.trim();
+    if (envToken) return envToken;
+  }
+  return null;
 }
 
 export function setProviderCredential(providerId: string, secret: string): void {
@@ -134,12 +138,25 @@ export function getProviderCredentialMeta(
 ): { configured: boolean; hint: string | null; updatedAt: string | null } {
   const store = readStore();
   const record = store[providerId];
-  if (!record) return { configured: false, hint: null, updatedAt: null };
-  const value = decryptValue(record);
-  if (!value) return { configured: false, hint: null, updatedAt: null };
-  return {
-    configured: true,
-    hint: maskSecret(value),
-    updatedAt: record.updatedAt,
-  };
+  if (record) {
+    const value = decryptValue(record);
+    if (value) {
+      return {
+        configured: true,
+        hint: maskSecret(value),
+        updatedAt: record.updatedAt,
+      };
+    }
+  }
+  if (providerId === 'huggingface') {
+    const envToken = process.env.HF_TOKEN?.trim();
+    if (envToken) {
+      return {
+        configured: true,
+        hint: `${maskSecret(envToken)} (HF_TOKEN)`,
+        updatedAt: null,
+      };
+    }
+  }
+  return { configured: false, hint: null, updatedAt: null };
 }
