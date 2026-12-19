@@ -7,7 +7,7 @@ export type ProviderId =
   | 'openrouter'
   | 'huggingface'
   | 'ollama';
-export type TaskRole = 'architect' | 'code' | 'fast';
+export type TaskRole = 'architect' | 'code' | 'fast' | 'utility' | 'vision';
 
 export interface ProviderDefinition {
   id: ProviderId;
@@ -95,21 +95,11 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     id: 'gemini-3-flash-preview',
     providerId: 'google',
     displayName: 'Gemini 3 Flash Preview',
-    roles: ['code', 'fast', 'architect'],
+    roles: ['code', 'fast', 'architect', 'vision'],
     supportsTools: true,
     supportsVision: true,
     contextWindow: 1000000,
     priority: 1,
-  },
-  {
-    id: 'gemini-3.1-pro-preview',
-    providerId: 'google',
-    displayName: 'Gemini 3.1 Pro Preview',
-    roles: ['architect', 'code'],
-    supportsTools: true,
-    supportsVision: true,
-    contextWindow: 1000000,
-    priority: 2,
   },
   // Groq
   {
@@ -125,7 +115,7 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     id: 'qwen/qwen3.8-27b',
     providerId: 'groq',
     displayName: 'Qwen 3.8 27B (Groq)',
-    roles: ['architect', 'code', 'fast'],
+    roles: ['architect', 'code', 'fast', 'vision'],
     supportsTools: true,
     supportsVision: true,
     contextWindow: 128000,
@@ -135,7 +125,7 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     id: 'openai/gpt-oss-20b',
     providerId: 'groq',
     displayName: 'GPT-OSS 20B (Groq)',
-    roles: ['fast'],
+    roles: ['fast', 'utility'],
     supportsTools: true,
     contextWindow: 128000,
     priority: 2,
@@ -163,18 +153,18 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     id: 'nvidia/nemotron-3.5-super-vl-120b-a12b',
     providerId: 'nvidia',
     displayName: 'Nemotron 3.5 Super 120B (NIM)',
-    roles: ['architect', 'code', 'fast'],
+    roles: ['architect', 'code', 'fast', 'vision'],
     supportsTools: true,
     supportsVision: true,
     contextWindow: 128000,
     priority: 3,
   },
-  // OpenRouter (Free fallback)
+  // OpenRouter (Free fallback — never used for 'utility' tier)
   {
     id: 'google/gemma-4-31b-it:free',
     providerId: 'openrouter',
     displayName: 'Gemma 4 31B IT (Free)',
-    roles: ['architect', 'code', 'fast'],
+    roles: ['architect', 'code', 'fast', 'vision'],
     supportsTools: true,
     supportsVision: true,
     contextWindow: 128000,
@@ -184,7 +174,7 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     id: 'nvidia/nemotron-3.5-super-vl:free',
     providerId: 'openrouter',
     displayName: 'Nemotron 3.5 Super VL (Free)',
-    roles: ['architect', 'code', 'fast'],
+    roles: ['architect', 'code', 'fast', 'vision'],
     supportsTools: true,
     supportsVision: true,
     contextWindow: 128000,
@@ -194,7 +184,7 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free',
     providerId: 'openrouter',
     displayName: 'Nemotron 3 Nano Omni (Free)',
-    roles: ['architect', 'code', 'fast'],
+    roles: ['architect', 'code', 'fast', 'vision'],
     supportsTools: true,
     supportsVision: true,
     contextWindow: 128000,
@@ -205,7 +195,7 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     id: 'deepseek-ai/DeepSeek-V4.1-Flash',
     providerId: 'huggingface',
     displayName: 'DeepSeek V4.1 Flash (HF)',
-    roles: ['architect', 'code'],
+    roles: ['architect', 'code', 'vision'],
     supportsTools: true,
     supportsVision: true,
     contextWindow: 128000,
@@ -224,7 +214,7 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     id: 'Qwen/Qwen3.8-27B',
     providerId: 'huggingface',
     displayName: 'Qwen3.8 27B (HF)',
-    roles: ['code', 'fast'],
+    roles: ['code', 'fast', 'vision'],
     supportsTools: true,
     supportsVision: true,
     contextWindow: 128000,
@@ -243,7 +233,7 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     id: 'openrouter/free',
     providerId: 'openrouter',
     displayName: 'OpenRouter Free Router',
-    roles: ['architect', 'code', 'fast'],
+    roles: ['architect', 'code', 'fast', 'vision'],
     supportsTools: true,
     supportsVision: true,
     contextWindow: 128000,

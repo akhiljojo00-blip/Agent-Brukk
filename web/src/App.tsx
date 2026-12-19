@@ -11,6 +11,7 @@ import {
   FolderTree,
   GitBranch,
   Globe,
+  Image as ImageIcon,
   ImagePlus,
   KeyRound,
   Loader2,
@@ -132,6 +133,14 @@ type StreamItem =
     }
   | {
       id: string;
+      kind: 'vision_spec';
+      spec: string;
+      providerId: string;
+      modelId: string;
+      latencyMs: number;
+    }
+  | {
+      id: string;
       kind: 'build_summary';
       filesModified: number;
       verificationPassed: boolean | null;
@@ -139,6 +148,7 @@ type StreamItem =
       stepsUsed: number;
       checkpointId?: string;
       reverted?: boolean;
+      tokensSavedEstimate?: number;
     }
   | { id: string; kind: 'failover'; message: string }
   | { id: string; kind: 'error'; error: string };
@@ -420,8 +430,24 @@ export function App() {
             switch (event.type) {
               case 'thinking':
                 setThinkingLabel(
-                  `Step ${event.step} · ${event.role} (${event.mode} mode)...`,
+                  event.role === 'vision'
+                    ? 'Analyzing attached image(s) -> Visual Spec...'
+                    : `Step ${event.step} · ${event.role} (${event.mode} mode)...`,
                 );
+                break;
+
+              case 'vision_spec':
+                setStreamItems((prev) => [
+                  ...prev,
+                  {
+                    id: crypto.randomUUID(),
+                    kind: 'vision_spec',
+                    spec: event.spec,
+                    providerId: event.providerId,
+                    modelId: event.modelId,
+                    latencyMs: event.latencyMs,
+                  },
+                ]);
                 break;
 
               case 'router_failover': {
@@ -652,6 +678,7 @@ export function App() {
                       reason: event.reason,
                       stepsUsed: event.stepsUsed,
                       checkpointId: event.checkpointId,
+                      tokensSavedEstimate: event.tokensSavedEstimate,
                     },
                   ]);
                 }
@@ -747,6 +774,40 @@ export function App() {
     setSlashIndex(0);
   }
 
+  async function compressImageFile(file: File): Promise<string> {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Failed to decode image'));
+        el.src = objectUrl;
+      });
+      const maxEdge = 1280;
+      const longest = Math.max(img.naturalWidth || img.width, img.naturalHeight || img.height, 1);
+      const scale = longest > maxEdge ? maxEdge / longest : 1;
+      const width = Math.max(1, Math.round((img.naturalWidth || img.width) * scale));
+      const height = Math.max(1, Math.round((img.naturalHeight || img.height) * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('Canvas 2D context unavailable');
+      }
+      ctx.drawImage(img, 0, 0, width, height);
+
+      const webpUrl = canvas.toDataURL('image/webp', 0.82);
+      if (webpUrl.startsWith('data:image/webp')) {
+        return webpUrl;
+      }
+      return canvas.toDataURL('image/jpeg', 0.82);
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+
   function handleImageFiles(files: FileList | File[]) {
     setImageError(null);
     const list = Array.from(files);
@@ -755,19 +816,24 @@ export function App() {
         setImageError('Only PNG, JPG, and WebP images are supported.');
         continue;
       }
-      if (file.size > 4 * 1024 * 1024) {
-        setImageError(`"${file.name}" exceeds the 4MB limit.`);
+      if (file.size > 8 * 1024 * 1024) {
+        setImageError(`"${file.name}" exceeds the 8MB raw upload limit.`);
         continue;
       }
-      const reader = new FileReader();
-      reader.onload = () => {
-        const dataUrl = typeof reader.result === 'string' ? reader.result : '';
-        if (!dataUrl) return;
-        setAttachedImages((prev) =>
-          prev.length >= 3 ? prev : [...prev, { dataUrl, name: file.name || 'screenshot.png' }],
-        );
-      };
-      reader.readAsDataURL(file);
+      void compressImageFile(file)
+        .then((dataUrl) => {
+          if (!dataUrl) return;
+          if (dataUrl.length > 600_000) {
+            setImageError(`"${file.name}" remained too large after compression.`);
+            return;
+          }
+          setAttachedImages((prev) =>
+            prev.length >= 3 ? prev : [...prev, { dataUrl, name: file.name || 'screenshot.webp' }],
+          );
+        })
+        .catch(() => {
+          setImageError(`Failed to process "${file.name}".`);
+        });
     }
   }
 
@@ -1342,6 +1408,28 @@ export function App() {
                     );
                   }
 
+                  if (item.kind === 'vision_spec') {
+                    return (
+                      <div
+                        key={item.id}
+                        className="rounded-md border border-[#38BDF8]/35 bg-[#111822] px-3.5 py-2.5 text-xs"
+                      >
+                        <div className="mb-1.5 flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-1.5 font-medium text-[#38BDF8]">
+                            <ImageIcon className="h-3.5 w-3.5" />
+                            Visual Spec Extracted
+                          </span>
+                          <span className="font-mono text-[10px] text-[#8B949E]">
+                            {item.providerId}:{item.modelId} · {item.latencyMs}ms
+                          </span>
+                        </div>
+                        <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-[#C9D1D9]">
+                          {item.spec}
+                        </pre>
+                      </div>
+                    );
+                  }
+
                   if (item.kind === 'failover') {
                     return (
                       <div
@@ -1469,6 +1557,11 @@ export function App() {
                           {statusText}
                         </span>
                         <div className="flex items-center gap-2">
+                          {item.tokensSavedEstimate !== undefined && item.tokensSavedEstimate > 0 && (
+                            <span className="rounded bg-[#13171D]/80 px-2 py-0.5 font-mono text-[10px] text-[#8B949E]">
+                              ~{item.tokensSavedEstimate} tok saved
+                            </span>
+                          )}
                           {item.checkpointId &&
                             (item.reverted ? (
                               <span className="rounded bg-[#13171D] px-2 py-0.5 font-mono text-[10px] text-[#8B949E]">

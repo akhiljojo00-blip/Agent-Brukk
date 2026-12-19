@@ -70,7 +70,7 @@ export function executeReadFile(args: z.infer<typeof ReadFileSchema>): string {
   const raw = fs.readFileSync(absolutePath, 'utf8');
   const allLines = raw.split(/\r?\n/);
   const start = Math.max(1, args.startLine ?? 1);
-  const end = Math.min(allLines.length, args.endLine ?? Math.min(allLines.length, start + 399));
+  const end = Math.min(allLines.length, args.endLine ?? Math.min(allLines.length, start + 249));
 
   if (start > allLines.length) {
     return `(file has ${allLines.length} lines; startLine ${start} is past EOF)`;
@@ -90,12 +90,12 @@ export function executeReadFile(args: z.infer<typeof ReadFileSchema>): string {
     charTruncatedNote = `\n... (output capped at ${MAX_READ_CHARS} chars; pass smaller startLine/endLine range to read more)`;
   }
 
-  const lineTruncatedNote =
-    !charTruncatedNote && end < allLines.length && args.endLine === undefined
-      ? `\n... (truncated at line ${end} of ${allLines.length}; pass startLine/endLine to read more)`
-      : '';
+  const header =
+    end < allLines.length && args.endLine === undefined
+      ? `[Lines ${start}-${end} of ${allLines.length} total — pass startLine/endLine to read more]`
+      : `${relativePath} (lines ${start}-${end} of ${allLines.length})`;
 
-  return `${relativePath} (lines ${start}-${end} of ${allLines.length}):\n${formatted}${charTruncatedNote}${lineTruncatedNote}`;
+  return `${relativePath} ${header}:\n${formatted}${charTruncatedNote}`;
 }
 
 export function executeSearchCode(args: z.infer<typeof SearchCodeSchema>): string {

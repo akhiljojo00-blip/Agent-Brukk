@@ -15,6 +15,7 @@ const FAILOVER_STATUS_CODES = new Set([429, 402, 503, 401, 404, 400, 410]);
 const DEFAULT_TRANSIENT_COOLDOWN_MS = 25_000;
 const AUTH_COOLDOWN_MS = 300_000;
 const BILLING_COOLDOWN_MS = 30 * 60 * 1000;
+const MODEL_NOT_FOUND_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const MAX_WAIT_CYCLE_MS = 40_000;
 const MAX_WAIT_CYCLES = 2;
 
@@ -79,12 +80,11 @@ function parseRetryDelayMs(err: unknown, message: string, statusCode?: number): 
     return BILLING_COOLDOWN_MS;
   }
 
-  if (
-    statusCode === 401 ||
-    statusCode === 404 ||
-    statusCode === 400 ||
-    statusCode === 410
-  ) {
+  if (statusCode === 404 || statusCode === 410) {
+    return MODEL_NOT_FOUND_COOLDOWN_MS;
+  }
+
+  if (statusCode === 401 || statusCode === 400) {
     return AUTH_COOLDOWN_MS;
   }
 
@@ -228,6 +228,7 @@ export class SmartModelRouter {
     this.pruneExpiredCooldowns();
 
     return MODEL_CATALOG.filter((model) => {
+      if (role === 'utility' && model.providerId === 'openrouter') return false;
       if (!model.roles.includes(role)) return false;
       if (requireTools && !model.supportsTools) return false;
       if (requireVision && !model.supportsVision) return false;
@@ -262,6 +263,7 @@ export class SmartModelRouter {
     let shortest: number | null = null;
 
     for (const model of MODEL_CATALOG) {
+      if (role === 'utility' && model.providerId === 'openrouter') continue;
       if (!model.roles.includes(role)) continue;
       if (requireTools && !model.supportsTools) continue;
       if (requireVision && !model.supportsVision) continue;
@@ -285,6 +287,7 @@ export class SmartModelRouter {
   ): ModelDefinition | null {
     let best: { model: ModelDefinition; failedAt: number } | null = null;
     for (const model of MODEL_CATALOG) {
+      if (role === 'utility' && model.providerId === 'openrouter') continue;
       if (!model.roles.includes(role)) continue;
       if (requireTools && !model.supportsTools) continue;
       if (!model.supportsVision) continue;
@@ -374,6 +377,9 @@ export class SmartModelRouter {
           const err = new Error('Aborted');
           err.name = 'AbortError';
           throw err;
+        }
+        if (this.cooldowns.has(this.modelKey(candidate.providerId, candidate.id))) {
+          continue;
         }
 
         const credential = getProviderCredential(candidate.providerId);

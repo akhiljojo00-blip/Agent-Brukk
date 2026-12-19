@@ -5,7 +5,7 @@ export type ProviderId =
   | 'openrouter'
   | 'huggingface'
   | 'ollama';
-export type TaskRole = 'architect' | 'code' | 'fast';
+export type TaskRole = 'architect' | 'code' | 'fast' | 'utility' | 'vision';
 export type AgentMode = 'plan' | 'build';
 export type SkillSource = 'built-in' | 'global' | 'project';
 
@@ -143,6 +143,13 @@ export type AgentEvent =
       step: number;
       note?: string;
     }
+  | {
+      type: 'vision_spec';
+      spec: string;
+      providerId: ProviderId;
+      modelId: string;
+      latencyMs: number;
+    }
   | { type: 'error'; error: string }
   | {
       type: 'done';
@@ -152,6 +159,7 @@ export type AgentEvent =
       filesModified?: number;
       verificationPassed?: boolean | null;
       checkpointId?: string;
+      tokensSavedEstimate?: number;
     };
 
 export interface TerminalEntry {
