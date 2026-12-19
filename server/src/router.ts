@@ -14,6 +14,7 @@ import {
 const FAILOVER_STATUS_CODES = new Set([429, 402, 503, 401, 404, 400, 410]);
 const DEFAULT_TRANSIENT_COOLDOWN_MS = 25_000;
 const AUTH_COOLDOWN_MS = 300_000;
+const BILLING_COOLDOWN_MS = 30 * 60 * 1000;
 const MAX_WAIT_CYCLE_MS = 40_000;
 const MAX_WAIT_CYCLES = 2;
 
@@ -74,9 +75,12 @@ export interface RouteCompletionOutput {
 }
 
 function parseRetryDelayMs(err: unknown, message: string, statusCode?: number): number {
+  if (statusCode === 402) {
+    return BILLING_COOLDOWN_MS;
+  }
+
   if (
     statusCode === 401 ||
-    statusCode === 402 ||
     statusCode === 404 ||
     statusCode === 400 ||
     statusCode === 410
@@ -165,15 +169,37 @@ export class SmartModelRouter {
     reason: string,
     err?: unknown,
   ): void {
-    const key = this.modelKey(providerId, modelId);
     const transient = statusCode === 429 || statusCode === 503;
     const duration = parseRetryDelayMs(err, reason, statusCode);
+    const now = Date.now();
+
+    // Billing / credit exhaustion (402) affects the entire provider, not just one model.
+    if (statusCode === 402) {
+      const providerModels = MODEL_CATALOG.filter((m) => m.providerId === providerId);
+      const modelIds = new Set<string>([modelId, ...providerModels.map((m) => m.id)]);
+      for (const id of modelIds) {
+        const key = this.modelKey(providerId, id);
+        this.cooldowns.set(key, {
+          key,
+          providerId,
+          modelId: id,
+          until: now + duration,
+          failedAt: now,
+          statusCode,
+          transient,
+          reason,
+        });
+      }
+      return;
+    }
+
+    const key = this.modelKey(providerId, modelId);
     this.cooldowns.set(key, {
       key,
       providerId,
       modelId,
-      until: Date.now() + duration,
-      failedAt: Date.now(),
+      until: now + duration,
+      failedAt: now,
       statusCode,
       transient,
       reason,
@@ -266,7 +292,7 @@ export class SmartModelRouter {
 
       const cd = this.cooldowns.get(this.modelKey(model.providerId, model.id));
       if (!cd) continue;
-      if (cd.statusCode === 401 || cd.statusCode === 404 || cd.statusCode === 410) continue;
+      if (cd.statusCode === 401 || cd.statusCode === 402 || cd.statusCode === 404 || cd.statusCode === 410) continue;
 
       if (!best || cd.failedAt < best.failedAt) {
         best = { model, failedAt: cd.failedAt };

@@ -125,7 +125,7 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     id: 'qwen/qwen3.8-27b',
     providerId: 'groq',
     displayName: 'Qwen 3.8 27B (Groq)',
-    roles: ['code', 'fast'],
+    roles: ['architect', 'code', 'fast'],
     supportsTools: true,
     supportsVision: true,
     contextWindow: 128000,
@@ -231,16 +231,6 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     priority: 3,
   },
   {
-    id: 'google/gemma-4-31b-it',
-    providerId: 'huggingface',
-    displayName: 'Gemma 4 31B IT (HF)',
-    roles: ['architect', 'code', 'fast'],
-    supportsTools: true,
-    supportsVision: true,
-    contextWindow: 128000,
-    priority: 4,
-  },
-  {
     id: 'z-ai/glm-5.3:free',
     providerId: 'openrouter',
     displayName: 'GLM 5.3 (Free)',
@@ -248,6 +238,16 @@ export const MODEL_CATALOG: ModelDefinition[] = [
     supportsTools: true,
     contextWindow: 128000,
     priority: 5,
+  },
+  {
+    id: 'openrouter/free',
+    providerId: 'openrouter',
+    displayName: 'OpenRouter Free Router',
+    roles: ['architect', 'code', 'fast'],
+    supportsTools: true,
+    supportsVision: true,
+    contextWindow: 128000,
+    priority: 6,
   },
   // Ollama (Local)
   {
