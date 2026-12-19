@@ -5,10 +5,13 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
   FileText,
   Flame,
   FolderTree,
+  Gauge,
   GitBranch,
   Globe,
   Image as ImageIcon,
@@ -17,25 +20,26 @@ import {
   Loader2,
   MessageSquare,
   Monitor,
+  PanelLeft,
+  PanelRight,
   Plug,
   Plus,
   RefreshCw,
-  RotateCcw,
   Search,
   Send,
   Settings,
-  Shield,
   ShieldAlert,
   Smartphone,
   Sparkles,
   Square,
   Target,
   Terminal,
-  Wrench,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
   approveCommandApi,
+  deleteSessionApi,
   fetchGitStatus,
   fetchMcpStatus,
   fetchProviders,
@@ -43,25 +47,30 @@ import {
   fetchSessions,
   fetchSettings,
   fetchSkills,
-  fetchTraceDetail,
-  fetchTraces,
+  fetchUsage,
   fetchWorkspace,
+  refreshUsage,
   reloadMcpServers,
   revertCheckpointApi,
   saveSessionApi,
   setUnauthorizedHandler,
   setWorkspacePath,
   streamAgentRun,
+  updateSettingsApi,
 } from './api';
+import { ExecutionReportCard } from './components/ExecutionReportCard';
 import { FileTree } from './components/FileTree';
 import { MarkdownMessage } from './components/MarkdownMessage';
+import { ModelPicker } from './components/ModelPicker';
 import { PlanApprovalCard } from './components/PlanApprovalCard';
 import { SettingsModal } from './components/SettingsModal';
 import { ToolCallCard } from './components/ToolCallCard';
 import { UnlockModal } from './components/UnlockModal';
+import { UsageInspector } from './components/UsageInspector';
 import type {
   AgentMode,
   AppSettings,
+  ExecutionReport,
   FileTreeNode,
   GitStatusResponse,
   ImageAttachment,
@@ -71,10 +80,8 @@ import type {
   SessionSummary,
   SkillSource,
   SkillSummary,
-  TelemetryEntry,
   TerminalEntry,
-  TraceSpan,
-  TraceSummary,
+  UsageApiResponse,
 } from './types';
 
 type StreamItem =
@@ -149,12 +156,14 @@ type StreamItem =
       checkpointId?: string;
       reverted?: boolean;
       tokensSavedEstimate?: number;
+      executionReport?: ExecutionReport;
     }
   | { id: string; kind: 'failover'; message: string }
   | { id: string; kind: 'error'; error: string };
 
-type RightTab = 'plan' | 'terminal' | 'telemetry' | 'preview';
+type RightTab = 'plan' | 'terminal' | 'usage' | 'preview';
 type MobilePane = 'chat' | 'files' | 'inspect';
+type LeftAccordion = 'files' | 'skills' | 'mcp';
 
 const DEFAULT_SETTINGS: AppSettings = {
   autonomyMode: 'standard',
@@ -166,6 +175,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   themeAccent: 'gold',
   uiDensity: 'comfortable',
   responseStyle: 'concise',
+  selectedModel: 'auto',
+  fallbackOnPinnedRateLimit: true,
 };
 
 function flattenFilePaths(nodes: FileTreeNode[]): string[] {
@@ -223,11 +234,21 @@ export function App() {
   const abortRef = useRef<AbortController | null>(null);
   const streamEndRef = useRef<HTMLDivElement | null>(null);
 
-  // Right pane tabs
+  // Right pane tabs & collapsible rails
   const [rightTab, setRightTab] = useState<RightTab>('plan');
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [leftAccordion, setLeftAccordion] = useState<LeftAccordion>('files');
+  const [sessionSearch, setSessionSearch] = useState('');
   const [activePlan, setActivePlan] = useState<SavedPlan | null>(null);
   const [terminalLogs, setTerminalLogs] = useState<TerminalEntry[]>([]);
-  const [telemetryLogs, setTelemetryLogs] = useState<TelemetryEntry[]>([]);
+  const [usage, setUsage] = useState<UsageApiResponse | null>(null);
+  const [refreshingUsage, setRefreshingUsage] = useState(false);
+  const [lowQuotaPrompt, setLowQuotaPrompt] = useState<{
+    text: string;
+    mode: AgentMode;
+    images: ImageAttachment[];
+  } | null>(null);
 
   // Sessions
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -235,15 +256,12 @@ export function App() {
   const streamItemsRef = useRef<StreamItem[]>([]);
   const [revertingCheckpointId, setRevertingCheckpointId] = useState<string | null>(null);
 
-  // Skills, MCP & Traces
+  // Skills & MCP
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [activeSkillNames, setActiveSkillNames] = useState<string[]>([]);
   const [slashIndex, setSlashIndex] = useState(0);
   const [mcpServers, setMcpServers] = useState<McpServerStatus[]>([]);
   const [reloadingMcp, setReloadingMcp] = useState(false);
-  const [traces, setTraces] = useState<TraceSummary[]>([]);
-  const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null);
-  const [selectedSpans, setSelectedSpans] = useState<TraceSpan[]>([]);
 
   const loadProviders = useCallback(async () => {
     try {
@@ -324,12 +342,24 @@ export function App() {
     }
   }, []);
 
-  const loadTraces = useCallback(async () => {
+  const loadUsage = useCallback(async () => {
     try {
-      const data = await fetchTraces();
-      setTraces(data.traces);
+      const data = await fetchUsage();
+      setUsage(data);
     } catch {
       // Ignore if server offline
+    }
+  }, []);
+
+  const handleRefreshUsage = useCallback(async () => {
+    setRefreshingUsage(true);
+    try {
+      const data = await refreshUsage();
+      setUsage(data);
+    } catch {
+      // Ignore refresh failure
+    } finally {
+      setRefreshingUsage(false);
     }
   }, []);
 
@@ -341,16 +371,15 @@ export function App() {
     void loadSkills();
     void loadMcp();
     void loadGitStatus();
-    void loadTraces();
+    void loadUsage();
     return () => setUnauthorizedHandler(null);
-  }, [loadSettings, loadProviders, loadWorkspace, loadSkills, loadMcp, loadGitStatus, loadTraces]);
+  }, [loadSettings, loadProviders, loadWorkspace, loadSkills, loadMcp, loadGitStatus, loadUsage]);
 
   useEffect(() => {
     streamItemsRef.current = streamItems;
     streamEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [streamItems, thinkingLabel]);
 
-  const activeModels = providers.flatMap((p) => p.models.filter((m) => m.active));
   const configuredProvidersCount = providers.filter((p) => p.configured).length;
 
   async function handleSetWorkspace(e: React.FormEvent) {
@@ -367,13 +396,11 @@ export function App() {
       setStreamItems([]);
       setCurrentSessionId(null);
       setTerminalLogs([]);
-      setTelemetryLogs([]);
       setActiveSkillNames([]);
-      setSelectedTraceId(null);
-      setSelectedSpans([]);
       await loadSkills();
       await loadMcp();
       await loadGitStatus();
+      await loadUsage();
       await loadSessionsForWorkspace(ws.root, true);
     } catch (err) {
       setWorkspaceError(err instanceof Error ? err.message : 'Invalid workspace path');
@@ -383,7 +410,12 @@ export function App() {
   }
 
   const executeAgentTurn = useCallback(
-    async (userPrompt: string, targetMode: AgentMode, images: ImageAttachment[] = []) => {
+    async (
+      userPrompt: string,
+      targetMode: AgentMode,
+      images: ImageAttachment[] = [],
+      options?: { economyMode?: boolean; selectedModelOverride?: string },
+    ) => {
       if (running) return;
       const trimmed = userPrompt.trim();
       if (!trimmed) return;
@@ -423,6 +455,8 @@ export function App() {
             prompt: trimmed,
             mode: targetMode,
             maxSteps: targetMode === 'build' ? settings.maxSteps : Math.min(settings.maxSteps, 15),
+            selectedModel: options?.selectedModelOverride ?? settings.selectedModel ?? 'auto',
+            ...(options?.economyMode ? { economyMode: true } : {}),
             ...(images.length > 0 ? { images } : {}),
             history,
           },
@@ -459,20 +493,15 @@ export function App() {
                 setThinkingLabel(`Step ${event.step} · ${event.reason}`);
                 break;
 
+              case 'phase_start':
+                setThinkingLabel(`${event.phase} (${event.role})...`);
+                break;
+
+              case 'phase_done':
+                setThinkingLabel(`${event.phase} completed (${event.model})`);
+                break;
+
               case 'telemetry':
-                setTelemetryLogs((prev) => [
-                  {
-                    id: crypto.randomUUID(),
-                    step: event.step,
-                    providerId: event.providerId,
-                    modelId: event.modelId,
-                    displayName: event.displayName,
-                    usage: event.usage,
-                    trace: event.trace,
-                    timestamp: new Date().toLocaleTimeString(),
-                  },
-                  ...prev,
-                ]);
                 break;
 
               case 'tool_call': {
@@ -679,6 +708,7 @@ export function App() {
                       stepsUsed: event.stepsUsed,
                       checkpointId: event.checkpointId,
                       tokensSavedEstimate: event.tokensSavedEstimate,
+                      executionReport: event.executionReport,
                     },
                   ]);
                 }
@@ -735,10 +765,22 @@ export function App() {
         void loadProviders();
         void loadWorkspace();
         void loadGitStatus();
-        void loadTraces();
+        void loadUsage();
       }
     },
-    [running, streamItems, workspaceRoot, currentSessionId, settings.maxSteps, loadSessionsForWorkspace, loadProviders, loadWorkspace, loadGitStatus, loadTraces],
+    [
+      running,
+      streamItems,
+      workspaceRoot,
+      currentSessionId,
+      settings.maxSteps,
+      settings.selectedModel,
+      loadSessionsForWorkspace,
+      loadProviders,
+      loadWorkspace,
+      loadGitStatus,
+      loadUsage,
+    ],
   );
 
   const slashMatch = prompt.match(/(?:^|\s)\/([a-z0-9_-]*)$/i);
@@ -842,6 +884,17 @@ export function App() {
     if (!prompt.trim() || running) return;
     const text = prompt;
     const imgs = attachedImages;
+
+    // Pre-Flight Credit Guard for Build runs when pool capacity is low or critical
+    if (
+      mode === 'build' &&
+      usage &&
+      (usage.capacitySummary.status === 'low' || usage.capacitySummary.status === 'critical')
+    ) {
+      setLowQuotaPrompt({ text, mode, images: imgs });
+      return;
+    }
+
     setPrompt('');
     setAttachedImages([]);
     setImageError(null);
@@ -865,6 +918,15 @@ export function App() {
       {/* Top Bar */}
       <header className="flex h-12 shrink-0 items-center justify-between border-b border-[#242C37] bg-[#13171D] px-4">
         <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setLeftCollapsed((v) => !v)}
+            className="hidden rounded border border-[#242C37] bg-[#0D1014] p-1 text-[#8B949E] transition hover:text-[#E6EDF3] lg:inline-flex"
+            title={leftCollapsed ? 'Expand left rail' : 'Collapse left rail'}
+          >
+            <PanelLeft className="h-3.5 w-3.5" />
+          </button>
+
           <div className="flex items-center gap-2">
             <div className="flex h-7 w-7 items-center justify-center rounded-md bg-[var(--accent)] text-[#0B0E12]">
               <Flame className="h-4 w-4 stroke-[2.25]" />
@@ -874,27 +936,14 @@ export function App() {
             </span>
           </div>
 
-          <span className="hidden h-4 w-px bg-[#242C37] sm:inline-block" />
-
-          <span
-            className={`hidden items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[11px] sm:inline-flex ${
-              mode === 'plan'
-                ? 'bg-[#34D399]/10 text-[#34D399]'
-                : 'bg-[var(--accent-soft)] text-[var(--accent)]'
-            }`}
-          >
-            {mode === 'plan' ? (
-              <>
-                <Shield className="h-3 w-3" />
-                Plan Mode (Read-only)
-              </>
-            ) : (
-              <>
-                <Wrench className="h-3 w-3" />
-                Build Mode (Write + Exec)
-              </>
-            )}
-          </span>
+          {workspaceRoot && (
+            <span
+              className="hidden max-w-[240px] truncate rounded border border-[#242C37] bg-[#0B0E12] px-2 py-0.5 font-mono text-[11px] text-[#9BA3B0] md:inline-block"
+              title={workspaceRoot}
+            >
+              {workspaceRoot}
+            </span>
+          )}
 
           {gitStatus.isGitRepo && gitStatus.branch && (
             <span
@@ -913,59 +962,24 @@ export function App() {
         </div>
 
         <div className="flex items-center gap-2">
-          {sessions.length > 0 && (
-            <select
-              aria-label="Session history"
-              disabled={running}
-              value={currentSessionId ?? ''}
-              onChange={async (e) => {
-                const id = e.target.value;
-                if (!id) return;
-                try {
-                  const res = await fetchSessionById(id);
-                  setCurrentSessionId(res.session.id);
-                  setStreamItems(res.session.streamItems as StreamItem[]);
-                } catch {
-                  // Ignore load error
-                }
+          {usage && (
+            <button
+              type="button"
+              onClick={() => {
+                setRightCollapsed(false);
+                setRightTab('usage');
+                setMobilePane('inspect');
               }}
-              className="hidden max-w-44 truncate rounded-md border border-[#242C37] bg-[#0D1014] px-2 py-1 text-xs text-[#C9D1D9] focus:border-[#E58A3C] focus:outline-none sm:block"
+              className="inline-flex items-center gap-1.5 rounded-md border border-[#242C37] bg-[#0D1014] px-2.5 py-1 text-xs font-medium text-[#C9D1D9] transition hover:border-[#3A4556]"
+              title="Open Quota & Usage Inspector"
             >
-              <option value="" disabled>
-                Sessions ({sessions.length})
-              </option>
-              {sessions.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.title}
-                </option>
-              ))}
-            </select>
+              <Gauge className="h-3.5 w-3.5 text-[var(--accent)]" />
+              <span className="capitalize">{usage.capacitySummary.status}</span>
+              <span className="hidden font-mono text-[10.5px] text-[#8B949E] sm:inline">
+                ({usage.capacitySummary.healthyModels}/{usage.capacitySummary.totalConfiguredModels})
+              </span>
+            </button>
           )}
-
-          <button
-            type="button"
-            disabled={running}
-            onClick={() => {
-              setCurrentSessionId(null);
-              setStreamItems([]);
-              setTerminalLogs([]);
-              setTelemetryLogs([]);
-            }}
-            className="inline-flex items-center gap-1 rounded-md border border-[#242C37] bg-[#1A2028] px-2.5 py-1.5 text-xs font-medium text-[#C9D1D9] transition hover:border-[#E58A3C]/60 hover:text-[#E58A3C] disabled:opacity-50"
-            title="Start a new chat session"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">New Chat</span>
-          </button>
-
-          <div className="hidden items-center gap-1.5 rounded-md border border-[#242C37] bg-[#0D1014] px-2.5 py-1 text-xs text-[#8B949E] md:flex">
-            <span
-              className={`h-2 w-2 rounded-full ${
-                activeModels.length > 0 ? 'bg-[#34D399]' : 'bg-[#FBBF24]'
-              }`}
-            />
-            <span>{activeModels.length} active models</span>
-          </div>
 
           <button
             type="button"
@@ -973,71 +987,65 @@ export function App() {
             className="inline-flex items-center gap-1.5 rounded-md border border-[#242C37] bg-[#1A2028] px-3 py-1.5 text-xs font-medium text-[#E6EDF3] transition hover:border-[var(--accent)]/60 hover:text-[var(--accent)]"
           >
             <Settings className="h-3.5 w-3.5 text-[var(--accent)]" />
-            Settings
+            <span className="hidden sm:inline">Settings</span>
             {configuredProvidersCount > 0 && (
               <span className="rounded bg-[var(--accent-soft)] px-1.5 font-mono text-[10px] text-[var(--accent)]">
                 {configuredProvidersCount}
               </span>
             )}
           </button>
+
+          <button
+            type="button"
+            onClick={() => setRightCollapsed((v) => !v)}
+            className="hidden rounded border border-[#242C37] bg-[#0D1014] p-1.5 text-[#8B949E] transition hover:text-[#E6EDF3] lg:inline-flex"
+            title={rightCollapsed ? 'Expand right inspector' : 'Collapse right inspector'}
+          >
+            <PanelRight className="h-3.5 w-3.5" />
+          </button>
         </div>
       </header>
 
-      {/* Main 3-Pane Workspace */}
+      {/* Main 3-Pane IDE Workspace */}
       <div className="flex min-h-0 flex-1">
-        {/* Left Pane: Target Workspace, Mode Toggle & Live File Tree */}
+        {/* Left Rail (260px, collapsible) */}
         <aside
           className={`${
             mobilePane === 'files' ? 'flex w-full' : 'hidden'
-          } shrink-0 flex-col border-r border-[#242C37] bg-[#13171D] lg:flex lg:w-72`}
+          } ${
+            leftCollapsed ? 'lg:hidden' : 'lg:flex lg:w-[260px]'
+          } shrink-0 flex-col border-r border-[#1F2631] bg-[#10141A]`}
         >
-          <div className="space-y-3 border-b border-[#242C37] p-3.5">
-            {/* Mode Toggle */}
-            <div>
-              <p className="mb-1.5 text-[11px] font-medium text-[#8B949E]">Agent Mode</p>
-              <div className="grid grid-cols-2 rounded-md border border-[#242C37] bg-[#0D1014] p-0.5">
-                <button
-                  type="button"
-                  disabled={running}
-                  onClick={() => setMode('plan')}
-                  className={`rounded py-1 text-xs font-medium transition ${
-                    mode === 'plan'
-                      ? 'bg-[#34D399]/15 text-[#34D399]'
-                      : 'text-[#8B949E] hover:text-[#E6EDF3]'
-                  }`}
-                >
-                  Chat / Plan
-                </button>
-                <button
-                  type="button"
-                  disabled={running}
-                  onClick={() => setMode('build')}
-                  className={`rounded py-1 text-xs font-medium transition ${
-                    mode === 'build'
-                      ? 'bg-[#E58A3C] text-[#0D1014]'
-                      : 'text-[#8B949E] hover:text-[#E6EDF3]'
-                  }`}
-                >
-                  Build
-                </button>
-              </div>
-            </div>
+          {/* + New Chat & Workspace Selector */}
+          <div className="space-y-2.5 border-b border-[#1F2631] p-3">
+            <button
+              type="button"
+              disabled={running}
+              onClick={() => {
+                setCurrentSessionId(null);
+                setStreamItems([]);
+                setTerminalLogs([]);
+                setMobilePane('chat');
+              }}
+              className="flex w-full items-center justify-center gap-1.5 rounded-md bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[#0B0E12] transition hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              New Chat
+            </button>
 
-            {/* Target Workspace Selector */}
             <form onSubmit={handleSetWorkspace}>
-              <p className="mb-1.5 text-[11px] font-medium text-[#8B949E]">Target Workspace</p>
               <div className="flex gap-1.5">
                 <input
                   type="text"
                   value={workspaceInput}
                   onChange={(e) => setWorkspaceInput(e.target.value)}
                   placeholder="C:\path\to\project"
-                  className="min-w-0 flex-1 rounded border border-[#242C37] bg-[#0D1014] px-2 py-1 font-mono text-[11px] text-[#E6EDF3] focus:border-[#E58A3C] focus:outline-none"
+                  className="min-w-0 flex-1 rounded border border-[#242C37] bg-[#0B0E12] px-2 py-1 font-mono text-[11px] text-[#E6EDF3] focus:border-[var(--accent)] focus:outline-none"
                 />
                 <button
                   type="submit"
                   disabled={savingWorkspace}
-                  className="rounded border border-[#242C37] bg-[#1A2028] px-2.5 py-1 text-[11px] font-medium text-[#E6EDF3] transition hover:border-[#E58A3C] disabled:opacity-50"
+                  className="rounded border border-[#242C37] bg-[#151A22] px-2 py-1 text-[11px] font-medium text-[#C9D1D9] transition hover:border-[var(--accent)] disabled:opacity-50"
                 >
                   Set
                 </button>
@@ -1048,147 +1056,269 @@ export function App() {
             </form>
           </div>
 
-          {/* File Tree */}
-          <div className="flex items-center justify-between border-b border-[#242C37] px-3.5 py-2 text-xs font-medium text-[#8B949E]">
-            <span className="flex items-center gap-1.5">
-              <FolderTree className="h-3.5 w-3.5 text-[#E58A3C]" />
-              Files
-            </span>
-            <button
-              type="button"
-              onClick={() => void loadWorkspace()}
-              className="rounded p-1 text-[#8B949E] transition hover:bg-[#1A2028] hover:text-[#E6EDF3]"
-              title="Refresh file tree"
-            >
-              <RefreshCw className="h-3 w-3" />
-            </button>
-          </div>
-
-          <div className="flex-1 overflow-y-auto p-2">
-            <FileTree
-              nodes={workspaceTree}
-              onSelectFile={(relPath) => {
-                setPrompt((prev) =>
-                  prev ? `${prev} \`${relPath}\`` : `Inspect \`${relPath}\` and explain it.`,
-                );
-                setMobilePane('chat');
-              }}
-            />
-          </div>
-
-          {/* Installed Skills */}
-          <div className="border-t border-[#242C37]">
-            <div className="flex items-center justify-between px-3.5 py-2 text-xs font-medium text-[#8B949E]">
-              <span className="flex items-center gap-1.5">
-                <BookOpen className="h-3.5 w-3.5 text-[#E58A3C]" />
-                Installed Skills ({skills.length})
-              </span>
-              <button
-                type="button"
-                onClick={() => void loadSkills()}
-                className="rounded p-1 text-[#8B949E] transition hover:bg-[#1A2028] hover:text-[#E6EDF3]"
-                title="Rescan skills"
-              >
-                <RefreshCw className="h-3 w-3" />
-              </button>
+          {/* Searchable Recent Chats */}
+          <div className="flex min-h-0 flex-1 flex-col border-b border-[#1F2631]">
+            <div className="flex items-center gap-1.5 border-b border-[#1F2631]/60 px-3 py-1.5">
+              <Search className="h-3 w-3 shrink-0 text-[#6E7681]" />
+              <input
+                type="text"
+                value={sessionSearch}
+                onChange={(e) => setSessionSearch(e.target.value)}
+                placeholder="Search recent chats..."
+                className="min-w-0 flex-1 bg-transparent text-[11px] text-[#D0D7DE] placeholder:text-[#6E7681] focus:outline-none"
+              />
             </div>
-            <div className="max-h-40 space-y-1 overflow-y-auto px-2 pb-2">
-              {skills.length === 0 ? (
-                <p className="px-1.5 py-1 text-[11px] text-[#56606D]">No skills discovered.</p>
-              ) : (
-                skills.map((skill) => {
-                  const isActive = activeSkillNames.includes(skill.name);
+            <div className="flex-1 space-y-0.5 overflow-y-auto p-2">
+              {sessions
+                .filter(
+                  (s) =>
+                    !sessionSearch.trim() ||
+                    s.title.toLowerCase().includes(sessionSearch.trim().toLowerCase()),
+                )
+                .map((s) => {
+                  const isActive = s.id === currentSessionId;
                   return (
-                    <button
-                      key={`${skill.source}:${skill.name}`}
-                      type="button"
-                      onClick={() =>
-                        setPrompt((prev) =>
-                          prev ? `${prev.trimEnd()} /${skill.name} ` : `/${skill.name} `,
-                        )
-                      }
-                      title={skill.description}
-                      className={`flex w-full items-center justify-between rounded border px-2 py-1 text-left text-xs transition ${
+                    <div
+                      key={s.id}
+                      className={`group flex items-center justify-between gap-1 rounded px-2 py-1.5 text-xs transition ${
                         isActive
-                          ? 'border-[#E58A3C]/60 bg-[#E58A3C]/10 text-[#E58A3C]'
-                          : 'border-[#242C37] bg-[#0D1014] text-[#C9D1D9] hover:border-[#333E4D]'
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                          : 'text-[#C9D1D9] hover:bg-[#151A22]'
                       }`}
                     >
-                      <span className="truncate font-mono text-[11px]">/{skill.name}</span>
-                      <span className="ml-1.5 shrink-0 rounded bg-[#1A2028] px-1.5 py-0.5 text-[10px] text-[#8B949E]">
-                        {skill.source}
-                      </span>
-                    </button>
+                      <button
+                        type="button"
+                        disabled={running}
+                        onClick={async () => {
+                          try {
+                            const res = await fetchSessionById(s.id);
+                            setCurrentSessionId(res.session.id);
+                            setStreamItems(res.session.streamItems as StreamItem[]);
+                            setMobilePane('chat');
+                          } catch {
+                            // Ignore load error
+                          }
+                        }}
+                        className="min-w-0 flex-1 text-left"
+                      >
+                        <div className="truncate text-[11.5px] font-medium">{s.title}</div>
+                        <div className="font-mono text-[9.5px] text-[#6E7681]">
+                          {new Date(s.updatedAt).toLocaleDateString()} · {s.messageCount}m
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={running}
+                        onClick={async () => {
+                          try {
+                            await deleteSessionApi(s.id);
+                            setSessions((prev) => prev.filter((item) => item.id !== s.id));
+                            if (currentSessionId === s.id) {
+                              setCurrentSessionId(null);
+                              setStreamItems([]);
+                            }
+                          } catch {
+                            // Ignore delete error
+                          }
+                        }}
+                        className="hidden rounded p-1 text-[#6E7681] hover:text-[#F87171] group-hover:inline-flex"
+                        title="Delete session"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
                   );
-                })
+                })}
+              {sessions.length === 0 && (
+                <p className="px-2 py-2 text-[11px] text-[#6E7681]">No saved chats yet.</p>
               )}
             </div>
           </div>
 
-          {/* MCP Servers */}
-          <div className="border-t border-[#242C37]">
-            <div className="flex items-center justify-between px-3.5 py-2 text-xs font-medium text-[#8B949E]">
-              <span className="flex items-center gap-1.5">
-                <Plug className="h-3.5 w-3.5 text-[#E58A3C]" />
-                MCP Servers ({mcpServers.length})
-              </span>
+          {/* Single-Expanded Accordions: Files | Skills | MCP Servers */}
+          <div className="flex flex-col">
+            {/* Files Accordion */}
+            <div className="border-b border-[#1F2631]">
               <button
                 type="button"
-                disabled={reloadingMcp}
-                onClick={async () => {
-                  setReloadingMcp(true);
-                  try {
-                    const data = await reloadMcpServers();
-                    setMcpServers(data.servers);
-                  } finally {
-                    setReloadingMcp(false);
-                  }
-                }}
-                className="rounded p-1 text-[#8B949E] transition hover:bg-[#1A2028] hover:text-[#E6EDF3] disabled:opacity-50"
-                title="Reload .forge/mcp.json"
+                onClick={() => setLeftAccordion('files')}
+                className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-[#9BA3B0] hover:text-[#E6EDF3]"
               >
-                <RefreshCw className={`h-3 w-3 ${reloadingMcp ? 'animate-spin' : ''}`} />
+                <span className="flex items-center gap-1.5">
+                  {leftAccordion === 'files' ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  )}
+                  <FolderTree className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  Files
+                </span>
+                <span
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void loadWorkspace();
+                  }}
+                  className="rounded p-0.5 hover:bg-[#1A2028]"
+                  title="Refresh file tree"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                </span>
               </button>
+              {leftAccordion === 'files' && (
+                <div className="max-h-52 overflow-y-auto px-2 pb-2">
+                  <FileTree
+                    nodes={workspaceTree}
+                    onSelectFile={(relPath) => {
+                      setPrompt((prev) =>
+                        prev ? `${prev} @${relPath} ` : `Inspect @${relPath} and explain it.`,
+                      );
+                      setMobilePane('chat');
+                    }}
+                  />
+                </div>
+              )}
             </div>
-            <div className="max-h-32 space-y-1 overflow-y-auto px-2 pb-2">
-              {mcpServers.length === 0 ? (
-                <p className="px-1.5 py-1 text-[11px] text-[#56606D]">
-                  No MCP servers in <code className="text-[#8B949E]">.forge/mcp.json</code>.
-                </p>
-              ) : (
-                mcpServers.map((srv) => (
-                  <div
-                    key={srv.name}
-                    title={srv.error ?? `${srv.tools.length} tool(s)`}
-                    className="flex items-center justify-between rounded border border-[#242C37] bg-[#0D1014] px-2 py-1 text-xs"
-                  >
-                    <span className="truncate font-mono text-[11px] text-[#C9D1D9]">
-                      {srv.name}
-                    </span>
-                    <div className="ml-1.5 flex shrink-0 items-center gap-1">
-                      <span className="font-mono text-[10px] text-[#8B949E]">
-                        {srv.tools.length}t
-                      </span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] ${
-                          srv.status === 'connected'
-                            ? 'bg-[#34D399]/15 text-[#34D399]'
-                            : srv.status === 'error'
-                              ? 'bg-[#F87171]/15 text-[#F87171]'
-                              : 'bg-[#1A2028] text-[#8B949E]'
-                        }`}
+
+            {/* Skills Accordion */}
+            <div className="border-b border-[#1F2631]">
+              <button
+                type="button"
+                onClick={() => setLeftAccordion('skills')}
+                className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-[#9BA3B0] hover:text-[#E6EDF3]"
+              >
+                <span className="flex items-center gap-1.5">
+                  {leftAccordion === 'skills' ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  )}
+                  <BookOpen className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  Skills ({skills.length})
+                </span>
+              </button>
+              {leftAccordion === 'skills' && (
+                <div className="max-h-48 space-y-1 overflow-y-auto px-2 pb-2">
+                  {skills.length === 0 ? (
+                    <p className="px-1.5 py-1 text-[11px] text-[#56606D]">No skills discovered.</p>
+                  ) : (
+                    skills.map((skill) => {
+                      const isActive = activeSkillNames.includes(skill.name);
+                      return (
+                        <button
+                          key={`${skill.source}:${skill.name}`}
+                          type="button"
+                          onClick={() =>
+                            setPrompt((prev) =>
+                              prev ? `${prev.trimEnd()} /${skill.name} ` : `/${skill.name} `,
+                            )
+                          }
+                          title={skill.description}
+                          className={`flex w-full items-center justify-between rounded border px-2 py-1 text-left text-xs transition ${
+                            isActive
+                              ? 'border-[var(--accent)]/60 bg-[var(--accent-soft)] text-[var(--accent)]'
+                              : 'border-[#242C37] bg-[#0B0E12] text-[#C9D1D9] hover:border-[#333E4D]'
+                          }`}
+                        >
+                          <span className="truncate font-mono text-[11px]">/{skill.name}</span>
+                          <span className="ml-1.5 shrink-0 rounded bg-[#1A2028] px-1.5 py-0.5 text-[10px] text-[#8B949E]">
+                            {skill.source}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* MCP Servers Accordion */}
+            <div className="border-b border-[#1F2631]">
+              <button
+                type="button"
+                onClick={() => setLeftAccordion('mcp')}
+                className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-[#9BA3B0] hover:text-[#E6EDF3]"
+              >
+                <span className="flex items-center gap-1.5">
+                  {leftAccordion === 'mcp' ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  )}
+                  <Plug className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  MCP Servers ({mcpServers.length})
+                </span>
+                <span
+                  onClick={async (e) => {
+                    e.stopPropagation();
+                    setReloadingMcp(true);
+                    try {
+                      const data = await reloadMcpServers();
+                      setMcpServers(data.servers);
+                    } finally {
+                      setReloadingMcp(false);
+                    }
+                  }}
+                  className="rounded p-0.5 hover:bg-[#1A2028]"
+                  title="Reload .forge/mcp.json"
+                >
+                  <RefreshCw className={`h-3 w-3 ${reloadingMcp ? 'animate-spin' : ''}`} />
+                </span>
+              </button>
+              {leftAccordion === 'mcp' && (
+                <div className="max-h-40 space-y-1 overflow-y-auto px-2 pb-2">
+                  {mcpServers.length === 0 ? (
+                    <p className="px-1.5 py-1 text-[11px] text-[#56606D]">
+                      No MCP servers in <code className="text-[#8B949E]">.forge/mcp.json</code>.
+                    </p>
+                  ) : (
+                    mcpServers.map((srv) => (
+                      <div
+                        key={srv.name}
+                        title={srv.error ?? `${srv.tools.length} tool(s)`}
+                        className="flex items-center justify-between rounded border border-[#242C37] bg-[#0B0E12] px-2 py-1 text-xs"
                       >
-                        {srv.status}
-                      </span>
-                    </div>
-                  </div>
-                ))
+                        <span className="truncate font-mono text-[11px] text-[#C9D1D9]">
+                          {srv.name}
+                        </span>
+                        <div className="ml-1.5 flex shrink-0 items-center gap-1">
+                          <span className="font-mono text-[10px] text-[#8B949E]">
+                            {srv.tools.length}t
+                          </span>
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] ${
+                              srv.status === 'connected'
+                                ? 'bg-[#34D399]/15 text-[#34D399]'
+                                : srv.status === 'error'
+                                  ? 'bg-[#F87171]/15 text-[#F87171]'
+                                  : 'bg-[#1A2028] text-[#8B949E]'
+                            }`}
+                          >
+                            {srv.status}
+                          </span>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
               )}
             </div>
           </div>
 
-          <div className="border-t border-[#242C37] px-3.5 py-2 font-mono text-[10px] text-[#56606D] truncate" title={workspaceRoot}>
-            root: {workspaceRoot || '...'}
+          {/* Pinned Settings Footer in Left Rail */}
+          <div className="p-2.5">
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="flex w-full items-center justify-between rounded-md border border-[#1F2631] bg-[#151A22] px-3 py-1.5 text-xs font-medium text-[#C9D1D9] transition hover:border-[var(--accent)]/60 hover:text-[var(--accent)]"
+            >
+              <span className="flex items-center gap-2">
+                <Settings className="h-3.5 w-3.5 text-[var(--accent)]" />
+                Settings &amp; Rules
+              </span>
+              <span className="font-mono text-[10px] text-[#8B949E]">
+                {configuredProvidersCount} keys
+              </span>
+            </button>
           </div>
         </aside>
 
@@ -1524,84 +1654,36 @@ export function App() {
                   }
 
                   if (item.kind === 'build_summary') {
-                    const ok =
-                      item.reason === 'completed' &&
-                      (item.verificationPassed === true ||
-                        (item.verificationPassed === null && item.filesModified === 0));
-                    const fileLabel = `${item.filesModified} ${
-                      item.filesModified === 1 ? 'file' : 'files'
-                    } modified`;
-                    const statusText = ok
-                      ? item.verificationPassed === true
-                        ? `Build Completed — ${fileLabel}, verification passed`
-                        : `Build Completed — ${fileLabel}`
-                      : item.verificationPassed === false
-                        ? `Build Incomplete — ${fileLabel}, verification failed`
-                        : `Build Incomplete — ${fileLabel} (${item.reason})`;
-
                     return (
-                      <div
+                      <ExecutionReportCard
                         key={item.id}
-                        className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-3.5 py-2.5 text-xs font-medium ${
-                          ok
-                            ? 'border-[#34D399]/50 bg-[#34D399]/10 text-[#34D399]'
-                            : 'border-[#F87171]/50 bg-[#F87171]/10 text-[#F87171]'
-                        }`}
-                      >
-                        <span className="flex items-center gap-2">
-                          {ok ? (
-                            <CheckCircle2 className="h-4 w-4 shrink-0" />
-                          ) : (
-                            <AlertCircle className="h-4 w-4 shrink-0" />
-                          )}
-                          {statusText}
-                        </span>
-                        <div className="flex items-center gap-2">
-                          {item.tokensSavedEstimate !== undefined && item.tokensSavedEstimate > 0 && (
-                            <span className="rounded bg-[#13171D]/80 px-2 py-0.5 font-mono text-[10px] text-[#8B949E]">
-                              ~{item.tokensSavedEstimate} tok saved
-                            </span>
-                          )}
-                          {item.checkpointId &&
-                            (item.reverted ? (
-                              <span className="rounded bg-[#13171D] px-2 py-0.5 font-mono text-[10px] text-[#8B949E]">
-                                Reverted
-                              </span>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={running || revertingCheckpointId === item.checkpointId}
-                                onClick={async () => {
-                                  if (!item.checkpointId) return;
-                                  setRevertingCheckpointId(item.checkpointId);
-                                  try {
-                                    const res = await revertCheckpointApi(item.checkpointId);
-                                    setWorkspaceTree(res.tree);
-                                    void loadGitStatus();
-                                    setStreamItems((prev) =>
-                                      prev.map((s) =>
-                                        s.id === item.id && s.kind === 'build_summary'
-                                          ? { ...s, reverted: true }
-                                          : s,
-                                      ),
-                                    );
-                                  } finally {
-                                    setRevertingCheckpointId(null);
-                                  }
-                                }}
-                                className="inline-flex items-center gap-1 rounded border border-[#242C37] bg-[#13171D] px-2.5 py-1 text-[11px] font-medium text-[#E6EDF3] transition hover:border-[#E58A3C] hover:text-[#E58A3C] disabled:opacity-50"
-                              >
-                                <RotateCcw className="h-3 w-3" />
-                                {revertingCheckpointId === item.checkpointId
-                                  ? 'Reverting...'
-                                  : 'Revert Changes'}
-                              </button>
-                            ))}
-                          <span className="font-mono text-[11px] opacity-80">
-                            {item.stepsUsed} steps
-                          </span>
-                        </div>
-                      </div>
+                        report={item.executionReport}
+                        filesModifiedFallback={item.filesModified}
+                        verificationPassed={item.verificationPassed}
+                        reason={item.reason}
+                        stepsUsed={item.stepsUsed}
+                        checkpointId={item.checkpointId}
+                        reverted={item.reverted}
+                        reverting={revertingCheckpointId === item.checkpointId}
+                        tokensSavedEstimate={item.tokensSavedEstimate}
+                        onRevert={async (cpId) => {
+                          setRevertingCheckpointId(cpId);
+                          try {
+                            const res = await revertCheckpointApi(cpId);
+                            setWorkspaceTree(res.tree);
+                            void loadGitStatus();
+                            setStreamItems((prev) =>
+                              prev.map((s) =>
+                                s.id === item.id && s.kind === 'build_summary'
+                                  ? { ...s, reverted: true }
+                                  : s,
+                              ),
+                            );
+                          } finally {
+                            setRevertingCheckpointId(null);
+                          }
+                        }}
+                      />
                     );
                   }
 
@@ -1830,23 +1912,130 @@ export function App() {
                 <button
                   type="submit"
                   disabled={!prompt.trim()}
-                  className="inline-flex h-10 items-center gap-1.5 rounded-md bg-[#E58A3C] px-4 text-xs font-medium text-[#0D1014] transition hover:bg-[#F09A4E] disabled:opacity-50"
+                  className="inline-flex h-10 items-center gap-1.5 rounded-md bg-[var(--accent)] px-4 text-xs font-semibold text-[#0B0E12] transition hover:bg-[var(--accent-hover)] disabled:opacity-50"
                 >
                   <Send className="h-4 w-4" />
                   {mode === 'plan' ? 'Plan' : 'Build'}
                 </button>
               )}
             </div>
+
+            {/* Pre-Flight Credit Guard Warning Bar */}
+            {lowQuotaPrompt && (
+              <div className="mx-auto mt-2.5 flex max-w-3xl flex-wrap items-center justify-between gap-2 rounded-md border border-[#FBBF24]/40 bg-[#FBBF24]/10 px-3 py-2 text-xs">
+                <span className="font-medium text-[#FBBF24]">
+                  Low Quota Warning ({usage?.capacitySummary.status} capacity ·{' '}
+                  {usage?.capacitySummary.healthyModels}/{usage?.capacitySummary.totalConfiguredModels}{' '}
+                  healthy).
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const pending = lowQuotaPrompt;
+                      setLowQuotaPrompt(null);
+                      setPrompt('');
+                      setAttachedImages([]);
+                      setImageError(null);
+                      void executeAgentTurn(pending.text, pending.mode, pending.images, {
+                        economyMode: true,
+                      });
+                    }}
+                    className="rounded border border-[#FBBF24]/50 bg-[#13171D] px-2.5 py-1 text-[11px] font-medium text-[#FBBF24] hover:bg-[#1A2028]"
+                  >
+                    Continue in Economy Mode
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const pending = lowQuotaPrompt;
+                      setLowQuotaPrompt(null);
+                      setPrompt('');
+                      setAttachedImages([]);
+                      setImageError(null);
+                      setSettings((s) => ({ ...s, selectedModel: 'auto' }));
+                      void updateSettingsApi({ selectedModel: 'auto' });
+                      void executeAgentTurn(pending.text, pending.mode, pending.images, {
+                        selectedModelOverride: 'auto',
+                      });
+                    }}
+                    className="rounded border border-[#34D399]/50 bg-[#13171D] px-2.5 py-1 text-[11px] font-medium text-[#34D399] hover:bg-[#1A2028]"
+                  >
+                    Switch to Auto
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLowQuotaPrompt(null)}
+                    className="rounded px-2 py-1 text-[11px] text-[#8B949E] hover:text-[#E6EDF3]"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Docked Composer Control Bar */}
+            <div className="mx-auto mt-2 flex max-w-3xl flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="inline-flex rounded-md border border-[#242C37] bg-[#0B0E12] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => setMode('plan')}
+                    className={`rounded px-2 py-0.5 font-medium transition ${
+                      mode === 'plan'
+                        ? 'bg-[#34D399]/15 text-[#34D399]'
+                        : 'text-[#8B949E] hover:text-[#E6EDF3]'
+                    }`}
+                  >
+                    Plan
+                  </button>
+                  <button
+                    type="button"
+                    disabled={running}
+                    onClick={() => setMode('build')}
+                    className={`rounded px-2 py-0.5 font-medium transition ${
+                      mode === 'build'
+                        ? 'bg-[var(--accent)] text-[#0B0E12]'
+                        : 'text-[#8B949E] hover:text-[#E6EDF3]'
+                    }`}
+                  >
+                    Build
+                  </button>
+                </div>
+
+                <ModelPicker
+                  selectedModel={settings.selectedModel}
+                  usage={usage}
+                  disabled={running}
+                  onSelect={(modelKey) => {
+                    setSettings((s) => ({ ...s, selectedModel: modelKey }));
+                    void updateSettingsApi({ selectedModel: modelKey });
+                  }}
+                />
+              </div>
+
+              <div className="flex items-center gap-3 font-mono text-[10.5px] text-[#6E7681]">
+                <span>@file · /skill · /goal · /compact</span>
+                {usage && (
+                  <span className="hidden sm:inline">
+                    pool: {usage.capacitySummary.healthyModels}/{usage.capacitySummary.totalConfiguredModels}
+                  </span>
+                )}
+              </div>
+            </div>
           </form>
         </main>
 
-        {/* Right Pane: PLAN.md | Terminal | Router | Preview */}
+        {/* Right Inspector (380px, collapsible): Plan | Term | Usage | Preview */}
         <aside
           className={`${
             mobilePane === 'inspect' ? 'flex w-full' : 'hidden'
-          } shrink-0 flex-col border-l border-[#242C37] bg-[#13171D] lg:flex lg:w-96`}
+          } ${
+            rightCollapsed ? 'lg:hidden' : 'lg:flex lg:w-[380px]'
+          } shrink-0 flex-col border-l border-[#1F2631] bg-[#10141A]`}
         >
-          <div className="grid grid-cols-4 border-b border-[#242C37] text-[11px] font-medium">
+          <div className="grid grid-cols-4 border-b border-[#1F2631] text-[11px] font-medium">
             <button
               type="button"
               onClick={() => setRightTab('plan')}
@@ -1857,7 +2046,7 @@ export function App() {
               }`}
             >
               <FileText className="h-3.5 w-3.5" />
-              PLAN
+              Plan
             </button>
             <button
               type="button"
@@ -1873,15 +2062,15 @@ export function App() {
             </button>
             <button
               type="button"
-              onClick={() => setRightTab('telemetry')}
+              onClick={() => setRightTab('usage')}
               className={`flex items-center justify-center gap-1 border-b-2 py-2.5 transition ${
-                rightTab === 'telemetry'
+                rightTab === 'usage'
                   ? 'border-[var(--accent)] text-[#E6EDF3]'
                   : 'border-transparent text-[#8B949E] hover:text-[#E6EDF3]'
               }`}
             >
               <Activity className="h-3.5 w-3.5" />
-              Router
+              Usage
             </button>
             <button
               type="button"
@@ -1966,126 +2155,12 @@ export function App() {
               )
             )}
 
-            {rightTab === 'telemetry' && (
-              <div className="space-y-4">
-                <div>
-                  <p className="mb-2 text-[11px] font-medium text-[#8B949E]">
-                    Live Step Telemetry
-                  </p>
-                  {telemetryLogs.length === 0 ? (
-                    <p className="text-xs text-[#56606D]">
-                      No steps in the current session yet.
-                    </p>
-                  ) : (
-                    <div className="space-y-2">
-                      {telemetryLogs.map((entry) => (
-                        <div
-                          key={entry.id}
-                          className="rounded-md border border-[#242C37] bg-[#0D1014] p-2.5 text-xs"
-                        >
-                          <div className="flex items-center justify-between">
-                            <span className="font-mono text-[11px] text-[#E58A3C]">
-                              Step {entry.step}
-                            </span>
-                            <span className="text-[10px] text-[#56606D]">{entry.timestamp}</span>
-                          </div>
-                          <p className="mt-1 truncate font-mono text-[11px] text-[#34D399]">
-                            {entry.providerId}:{entry.modelId}
-                          </p>
-                          {entry.usage && (
-                            <p className="mt-1 font-mono text-[10px] text-[#8B949E]">
-                              tokens: {entry.usage.totalTokens} (in {entry.usage.promptTokens} /
-                              out {entry.usage.completionTokens})
-                            </p>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <div className="border-t border-[#242C37] pt-3">
-                  <div className="mb-2 flex items-center justify-between">
-                    <p className="text-[11px] font-medium text-[#8B949E]">
-                      Saved JSONL Traces ({traces.length})
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => void loadTraces()}
-                      className="rounded p-1 text-[#8B949E] transition hover:bg-[#1A2028] hover:text-[#E6EDF3]"
-                      title="Refresh traces"
-                    >
-                      <RefreshCw className="h-3 w-3" />
-                    </button>
-                  </div>
-
-                  {traces.length === 0 ? (
-                    <p className="text-xs text-[#56606D]">No saved traces yet.</p>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {traces.slice(0, 10).map((t) => {
-                        const isSelected = selectedTraceId === t.runId;
-                        return (
-                          <div
-                            key={t.runId}
-                            className="rounded border border-[#242C37] bg-[#0D1014]"
-                          >
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                if (isSelected) {
-                                  setSelectedTraceId(null);
-                                  setSelectedSpans([]);
-                                  return;
-                                }
-                                setSelectedTraceId(t.runId);
-                                try {
-                                  const detail = await fetchTraceDetail(t.runId);
-                                  setSelectedSpans(detail.spans);
-                                } catch {
-                                  setSelectedSpans([]);
-                                }
-                              }}
-                              className="flex w-full items-center justify-between px-2.5 py-2 text-left text-[11px] transition hover:bg-[#1A2028]/50"
-                            >
-                              <div className="min-w-0">
-                                <p className="truncate font-mono text-[#E6EDF3]">{t.runId}</p>
-                                <p className="text-[10px] text-[#8B949E]">
-                                  {t.mode} · {t.totalSteps} step(s) ·{' '}
-                                  {t.durationMs !== null ? `${t.durationMs}ms` : 'running'}
-                                </p>
-                              </div>
-                              <span
-                                className={`ml-2 shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] ${
-                                  t.finalStatus === 'completed'
-                                    ? 'bg-[#34D399]/15 text-[#34D399]'
-                                    : 'bg-[#FBBF24]/15 text-[#FBBF24]'
-                                }`}
-                              >
-                                {t.finalStatus}
-                              </span>
-                            </button>
-
-                            {isSelected && selectedSpans.length > 0 && (
-                              <div className="space-y-1 border-t border-[#242C37] p-2 font-mono text-[10px]">
-                                {selectedSpans.map((sp, i) => (
-                                  <div key={i} className="truncate text-[#C9D1D9]">
-                                    <span className="text-[#E58A3C]">{sp.type}</span>
-                                    {sp.step !== undefined ? ` s${sp.step}` : ''}
-                                    {sp.modelId ? ` ${sp.providerId}:${sp.modelId}` : ''}
-                                    {sp.name ? ` ${sp.name}` : ''}
-                                    {sp.durationMs !== undefined ? ` (${sp.durationMs}ms)` : ''}
-                                  </div>
-                                ))}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </div>
+            {rightTab === 'usage' && (
+              <UsageInspector
+                usage={usage}
+                refreshing={refreshingUsage}
+                onRefresh={() => void handleRefreshUsage()}
+              />
             )}
 
             {rightTab === 'preview' && (
@@ -2236,7 +2311,7 @@ export function App() {
             loadSkills(),
             loadMcp(),
             loadGitStatus(),
-            loadTraces(),
+            loadUsage(),
           ]);
         }}
       />

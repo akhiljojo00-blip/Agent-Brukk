@@ -281,6 +281,66 @@ export interface AppSettings {
   themeAccent: ThemeAccent;
   uiDensity: UiDensity;
   responseStyle: ResponseStyle;
+  selectedModel: string;
+  fallbackOnPinnedRateLimit: boolean;
+}
+
+export type ModelHealthStatus = 'healthy' | 'cooldown' | 'exhausted' | 'unavailable';
+export type TelemetrySource = 'live' | 'estimated';
+
+export interface CapacitySummary {
+  healthyModels: number;
+  totalConfiguredModels: number;
+  estimatedRemainingBuilds: number;
+  status: 'high' | 'medium' | 'low' | 'critical';
+}
+
+export interface OpenRouterKeyTelemetry {
+  usageDaily: number | null;
+  limit: number | null;
+  limitRemaining: number | null;
+  limitReset: string | null;
+  isFreeTier: boolean | null;
+  fetchedAt: string | null;
+  telemetrySource: TelemetrySource;
+}
+
+export interface UsageModelTelemetry {
+  key: string;
+  modelId: string;
+  displayName: string;
+  supportsVision: boolean;
+  supportsTools: boolean;
+  requestsToday: number;
+  promptTokensToday: number;
+  completionTokensToday: number;
+  lastStatus: ModelHealthStatus;
+  cooldownUntil: number | null;
+  cooldownRemainingSec: number;
+  telemetrySource: TelemetrySource;
+  limitRequests: number | null;
+  remainingRequests: number | null;
+  resetRequests: string | null;
+  limitTokens: number | null;
+  remainingTokens: number | null;
+  resetTokens: string | null;
+}
+
+export interface UsageProviderTelemetry {
+  providerId: ProviderId;
+  name: string;
+  configured: boolean;
+  requestsToday: number;
+  tokensToday: number;
+  telemetrySource: TelemetrySource;
+  openrouterKey?: OpenRouterKeyTelemetry;
+  models: UsageModelTelemetry[];
+}
+
+export interface UsageApiResponse {
+  dateUtc: string;
+  capacitySummary: CapacitySummary;
+  providers: UsageProviderTelemetry[];
 }
 
 export interface GitStatusResponse {

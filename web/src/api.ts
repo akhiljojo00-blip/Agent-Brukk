@@ -13,6 +13,7 @@ import type {
   StoredSession,
   TraceSpan,
   TraceSummary,
+  UsageApiResponse,
   WorkspaceResponse,
 } from './types';
 
@@ -276,11 +277,23 @@ export async function fetchGitStatus(): Promise<GitStatusResponse> {
   return parseJson<GitStatusResponse>(res);
 }
 
+export async function fetchUsage(): Promise<UsageApiResponse> {
+  const res = await apiFetch('/api/usage');
+  return parseJson<UsageApiResponse>(res);
+}
+
+export async function refreshUsage(): Promise<UsageApiResponse> {
+  const res = await apiFetch('/api/usage/refresh', { method: 'POST' });
+  return parseJson<UsageApiResponse>(res);
+}
+
 export async function streamAgentRun(
   payload: {
     prompt: string;
     mode: AgentMode;
     maxSteps?: number;
+    selectedModel?: string;
+    economyMode?: boolean;
     images?: ImageAttachment[];
     history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   },
