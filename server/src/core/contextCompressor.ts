@@ -177,10 +177,12 @@ export interface SemanticCompactResult {
 export async function semanticCompactHistory(input: {
   messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[];
   force?: boolean;
+  thresholdTokens?: number;
   signal?: AbortSignal;
 }): Promise<SemanticCompactResult> {
   const beforeTokens = estimateMessagesTokens(input.messages);
-  if (!input.force && beforeTokens <= COMPACT_TOKEN_THRESHOLD) {
+  const threshold = input.thresholdTokens ?? COMPACT_TOKEN_THRESHOLD;
+  if (!input.force && beforeTokens <= threshold) {
     return {
       messages: input.messages,
       compacted: false,

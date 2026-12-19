@@ -148,6 +148,8 @@ export interface RunAgentLoopInput {
   prompt: string;
   mode: AgentMode;
   maxSteps?: number;
+  selectedModel?: string;
+  economyMode?: boolean;
   history?: ChatTurnInput[];
   images?: ImageAttachmentInput[];
   signal?: AbortSignal;
@@ -341,10 +343,12 @@ export async function runAgentLoop(
   emit: (event: AgentEvent) => void,
 ): Promise<{ runId: string; stepsUsed: number; finalStatus: 'completed' | 'max_steps' | 'aborted' | 'error' }> {
   const settings = getSettings();
-  const maxSteps = Math.min(
+  const baseMaxSteps = Math.min(
     Math.max(input.maxSteps ?? (input.mode === 'build' ? settings.maxSteps : Math.min(settings.maxSteps, 15)), 1),
     40,
   );
+  const maxSteps = input.economyMode ? Math.min(baseMaxSteps, 10) : baseMaxSteps;
+  const activePinnedModel = input.selectedModel ?? settings.selectedModel ?? 'auto';
   const role: TaskRole = input.mode === 'plan' ? 'architect' : 'code';
   await mcpManager.ensureInitialized();
   const tools = getOpenAIToolsForMode(input.mode);
@@ -535,6 +539,7 @@ export async function runAgentLoop(
       const semCompact = await semanticCompactHistory({
         messages: activeMessages,
         force: false,
+        thresholdTokens: input.economyMode ? 3000 : undefined,
         signal: input.signal,
       });
       if (semCompact.compacted) {
@@ -550,8 +555,10 @@ export async function runAgentLoop(
         messages: activeMessages,
         tools,
         temperature: input.mode === 'plan' ? 0.2 : 0.1,
-        maxTokens: 4096,
+        maxTokens: input.economyMode ? 2048 : 4096,
         preferredModelKey: settings.stickyModel ? stickyModelKey : undefined,
+        pinnedModelKey: activePinnedModel,
+        fallbackOnPinnedRateLimit: settings.fallbackOnPinnedRateLimit,
         signal: input.signal,
         onWait: (info) => {
           emit({

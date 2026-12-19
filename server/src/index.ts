@@ -22,6 +22,7 @@ import {
   updateSettings,
 } from './core/settingsStore.js';
 import { discoverSkills } from './core/skills.js';
+import { usageTracker } from './core/usageTracker.js';
 import {
   GuardrailError,
   getWorkspaceRoot,
@@ -139,6 +140,8 @@ const AgentRunSchema = z.object({
   prompt: z.string().trim().min(1, 'Prompt is required').max(32000),
   mode: z.enum(['plan', 'build']).default('plan'),
   maxSteps: z.number().int().min(1).max(40).optional(),
+  selectedModel: z.string().max(120).optional(),
+  economyMode: z.boolean().optional(),
   images: z
     .array(
       z.object({
@@ -493,6 +496,8 @@ app.post('/api/agent/run', async (req, res) => {
         prompt: parsed.data.prompt,
         mode: parsed.data.mode,
         maxSteps: parsed.data.maxSteps,
+        selectedModel: parsed.data.selectedModel,
+        economyMode: parsed.data.economyMode,
         images: parsed.data.images,
         history: parsed.data.history,
         signal: abortController.signal,
@@ -597,6 +602,15 @@ app.delete('/api/providers/:id/key', (req, res) => {
   res.json({ removed, providerId: id });
 });
 
+app.get('/api/usage', (_req, res) => {
+  res.json(usageTracker.getUsageSnapshot(smartRouter.getCooldowns()));
+});
+
+app.post('/api/usage/refresh', async (_req, res) => {
+  await usageTracker.pollOpenRouterUsage(true);
+  res.json(usageTracker.getUsageSnapshot(smartRouter.getCooldowns()));
+});
+
 app.post('/api/chat/test', async (req, res) => {
   const parsed = TestChatSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -656,6 +670,7 @@ if (fs.existsSync(WEB_DIST_DIR)) {
 }
 
 app.listen(PORT, HOST, () => {
+  void usageTracker.pollOpenRouterUsage(true);
   console.log(
     `Agent Brukk server listening on http://${HOST}:${PORT}${ACCESS_TOKEN ? ' (token-protected)' : ''}`,
   );

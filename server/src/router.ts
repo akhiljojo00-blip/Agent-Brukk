@@ -1,5 +1,6 @@
 import type OpenAI from 'openai';
 import { getSettings } from './core/settingsStore.js';
+import { usageTracker } from './core/usageTracker.js';
 import { getProviderCredential } from './keystore.js';
 import {
   MODEL_CATALOG,
@@ -57,6 +58,8 @@ export interface RouteCompletionInput {
   temperature?: number;
   maxTokens?: number;
   preferredModelKey?: string;
+  pinnedModelKey?: string;
+  fallbackOnPinnedRateLimit?: boolean;
   signal?: AbortSignal;
   onWait?: (info: { waitMs: number; cycle: number; reason: string }) => void;
 }
@@ -246,6 +249,9 @@ export class SmartModelRouter {
         const bPref = this.modelKey(b.providerId, b.id) === preferredModelKey ? 0 : 1;
         if (aPref !== bPref) return aPref - bPref;
       }
+      const aPressure = usageTracker.isModelUnderPressure(a.providerId, a.id) ? 1 : 0;
+      const bPressure = usageTracker.isModelUnderPressure(b.providerId, b.id) ? 1 : 0;
+      if (aPressure !== bPressure) return aPressure - bPressure;
       const pDiff =
         (PROVIDER_PRIORITY[a.providerId] ?? 99) - (PROVIDER_PRIORITY[b.providerId] ?? 99);
       if (pDiff !== 0) return pDiff;
@@ -323,12 +329,36 @@ export class SmartModelRouter {
         throw err;
       }
 
+      const pinnedKey =
+        input.pinnedModelKey && input.pinnedModelKey !== 'auto'
+          ? input.pinnedModelKey
+          : undefined;
+      const allowFallback = input.fallbackOnPinnedRateLimit ?? true;
+
       let candidates = this.getCandidates(
         input.role,
         input.requireTools,
-        input.preferredModelKey,
+        pinnedKey ?? input.preferredModelKey,
         input.requireVision ?? false,
       );
+
+      if (pinnedKey) {
+        const pinnedModel = MODEL_CATALOG.find(
+          (m) =>
+            this.modelKey(m.providerId, m.id) === pinnedKey &&
+            (!input.requireTools || m.supportsTools) &&
+            (!input.requireVision || m.supportsVision) &&
+            Boolean(getProviderCredential(m.providerId)),
+        );
+        if (pinnedModel && !this.cooldowns.has(pinnedKey)) {
+          const rest = candidates.filter((c) => this.modelKey(c.providerId, c.id) !== pinnedKey);
+          candidates = allowFallback ? [pinnedModel, ...rest] : [pinnedModel];
+        } else if (!allowFallback) {
+          throw new Error(
+            `Pinned model "${pinnedKey}" is unavailable, on cooldown, or lacks required capabilities.`,
+          );
+        }
+      }
 
       if (candidates.length === 0) {
         if (input.requireVision && !retriedStaleVision) {
@@ -389,13 +419,31 @@ export class SmartModelRouter {
         const startedAt = Date.now();
 
         try {
-          const completion = await client.chat.completions.create(
-            {
-              ...basePayload,
-              model: candidate.id,
-            },
-            { signal: input.signal },
+          const { data: completion, response } = await client.chat.completions
+            .create(
+              {
+                ...basePayload,
+                model: candidate.id,
+              },
+              { signal: input.signal },
+            )
+            .withResponse();
+
+          usageTracker.ingestProviderHeaders(
+            candidate.providerId,
+            candidate.id,
+            response.headers,
           );
+          usageTracker.recordModelRequest({
+            providerId: candidate.providerId,
+            modelId: candidate.id,
+            ok: true,
+            promptTokens: completion.usage?.prompt_tokens,
+            completionTokens: completion.usage?.completion_tokens,
+          });
+          if (candidate.providerId === 'openrouter') {
+            void usageTracker.pollOpenRouterUsage(false);
+          }
 
           const choice = completion.choices[0];
           const latencyMs = Date.now() - startedAt;
@@ -433,6 +481,11 @@ export class SmartModelRouter {
             err,
             candidate.providerId === 'ollama' ? undefined : credential,
           );
+          const errHeaders =
+            err && typeof err === 'object'
+              ? ((err as { headers?: Headers | Record<string, unknown> }).headers ?? undefined)
+              : undefined;
+          usageTracker.ingestProviderHeaders(candidate.providerId, candidate.id, errHeaders);
 
           trace.push({
             providerId: candidate.providerId,
@@ -443,12 +496,24 @@ export class SmartModelRouter {
             latencyMs,
           });
 
-          if (statusCode !== undefined && FAILOVER_STATUS_CODES.has(statusCode)) {
-            this.putOnCooldown(candidate.providerId, candidate.id, statusCode, message, err);
-            continue;
-          }
+          const effectiveStatus =
+            statusCode !== undefined && FAILOVER_STATUS_CODES.has(statusCode)
+              ? statusCode
+              : (statusCode ?? 503);
+          this.putOnCooldown(candidate.providerId, candidate.id, effectiveStatus, message, err);
+          const cd = this.cooldowns.get(this.modelKey(candidate.providerId, candidate.id));
+          usageTracker.recordModelRequest({
+            providerId: candidate.providerId,
+            modelId: candidate.id,
+            ok: false,
+            statusCode: effectiveStatus,
+            cooldownUntil: cd?.until ?? null,
+          });
 
-          this.putOnCooldown(candidate.providerId, candidate.id, statusCode ?? 503, message, err);
+          if (pinnedKey && !allowFallback) {
+            throw new Error(`Pinned model ${pinnedKey} failed (${effectiveStatus}): ${message}`);
+          }
+          continue;
         }
       }
 
