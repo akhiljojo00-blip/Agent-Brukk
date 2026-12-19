@@ -251,6 +251,7 @@ function buildSystemPrompt(
   globalRules: string,
   responseStyle: 'concise' | 'balanced' | 'detailed',
   goalText?: string | null,
+  includeSkillsIndex = false,
 ): string {
   const root = getWorkspaceRoot();
   const styleRule =
@@ -266,8 +267,8 @@ function buildSystemPrompt(
     `OS: ${process.platform}`,
     '',
     'Strict Scope & Proportionality Rule:',
-    '- User constraints always win: if the user asks for "short", "simple", "minimal", or "no comments", write the shortest idiomatic code that satisfies the request — NO unrequested classes, CLI parsers, error-handling boilerplate, docstrings, or extra files.',
-    '- Match complexity to the task: a 2-line script stays 2 lines; a full web app or game gets clean modular architecture.',
+    '- Keep code ultra-short ONLY when the user asks for a simple script, snippet, or explicitly says "short / minimal / no comments".',
+    '- When the user asks to build a website, web app, game, or interactive UI, write complete, fully working, self-contained code with all interactive logic, styles, and edge cases wired up — NEVER output a 40-line stub or skip functionality to save lines.',
     '- Never guess: read existing files before editing; never invent APIs or claim a build works without running verification.',
     styleRule,
     ...(process.platform === 'win32'
@@ -288,7 +289,7 @@ function buildSystemPrompt(
       'Current mode: BUILD MODE (read + write + command execution).',
       'Workflow: Read -> Minimal Surgical Edit -> Verify -> Report.',
       'Never rewrite whole files with create_file when a targeted apply_diff works.',
-      'Always run a verification command (typecheck, build, or test) after your final edit and cite the exact command and result in your final summary.',
+      'Always run a verification command (typecheck, build, test via run_command, or verify_web_file for standalone .html/.js/.css files) after your final edit and cite the exact result in your final summary.',
       'Do not repeat the same failing tool call with identical arguments; inspect the error and adjust.',
     );
   }
@@ -308,7 +309,7 @@ function buildSystemPrompt(
     );
   }
 
-  if (skills.length > 0) {
+  if (includeSkillsIndex && skills.length > 0) {
     // Layer 2: Lazy skill index (names + source only; bodies load via load_skill or /skill)
     dynamicSuffix.push(
       '',
@@ -592,6 +593,7 @@ export async function runAgentLoop(
         settings.globalRules,
         settings.responseStyle,
         activeGoal,
+        /(?:^|\s)\/[a-z0-9_-]+/i.test(effectivePrompt),
       ),
     },
     ...preloadedSkillMessages,
@@ -955,6 +957,15 @@ export async function runAgentLoop(
             fileStatsMap.set(result.deletedPath, { additions: 0, deletions: 1 });
           }
           emit({ type: 'file_deleted', path: result.deletedPath });
+        }
+        if (result.webVerify) {
+          dirtySinceLastVerify = !result.webVerify.passed;
+          verificationPassed = result.webVerify.passed;
+          verifications.push({
+            command: `verify_web_file(${result.webVerify.path})`,
+            passed: result.webVerify.passed,
+            summary: result.webVerify.summary,
+          });
         }
         if (result.terminal) {
           const cmdOk = !result.terminal.timedOut && result.terminal.exitCode === 0;

@@ -14,6 +14,7 @@ import { getWorkspaceRoot, resolveSafePath } from '../guardrails/workspace.js';
 import { mcpManager } from '../mcp/mcpManager.js';
 import type { SavedPlan } from './planStore.js';
 import { FetchUrlSchema, executeFetchUrl } from './webTools.js';
+import { VerifyWebFileSchema, executeVerifyWebFile } from './webVerifyTool.js';
 import {
   ListDirSchema,
   ReadFileSchema,
@@ -45,6 +46,7 @@ const PLAN_MODE_TOOLS = new Set([
   'load_skill',
   'fetch_url',
   'explore_codebase',
+  'verify_web_file',
 ]);
 const BUILD_MODE_TOOLS = new Set([
   'list_dir',
@@ -57,6 +59,7 @@ const BUILD_MODE_TOOLS = new Set([
   'load_skill',
   'fetch_url',
   'explore_codebase',
+  'verify_web_file',
 ]);
 
 const LoadSkillSchema = z.object({
@@ -73,14 +76,11 @@ const ALL_TOOL_SCHEMAS: Record<string, OpenAI.Chat.Completions.ChatCompletionToo
     type: 'function',
     function: {
       name: 'list_dir',
-      description: 'List files and subdirectories in the target workspace (respects .agentignore).',
+      description: 'List directory entries.',
       parameters: {
         type: 'object',
         properties: {
-          path: {
-            type: 'string',
-            description: 'Relative directory path inside workspace (defaults to ".").',
-          },
+          path: { type: 'string', description: 'Relative dir (default ".").' },
         },
       },
     },
@@ -180,11 +180,25 @@ const ALL_TOOL_SCHEMAS: Record<string, OpenAI.Chat.Completions.ChatCompletionToo
     type: 'function',
     function: {
       name: 'delete_file',
-      description: 'Delete a regular file from the workspace (cannot delete directories).',
+      description: 'Delete a regular file.',
       parameters: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: 'Relative file path to delete.' },
+          path: { type: 'string', description: 'Relative file path.' },
+        },
+        required: ['path'],
+      },
+    },
+  },
+  verify_web_file: {
+    type: 'function',
+    function: {
+      name: 'verify_web_file',
+      description: 'Validate standalone .html, .js, or .css file structure and JS/CSS syntax.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Relative .html, .js, or .css path.' },
         },
         required: ['path'],
       },
@@ -287,6 +301,7 @@ export interface ToolExecutionResult {
   diff?: { path: string; preview: string };
   deletedPath?: string;
   hooks?: Array<{ name: string; ok: boolean }>;
+  webVerify?: { path: string; passed: boolean; summary: string };
   terminal?: {
     command: string;
     stdout: string;
@@ -458,6 +473,15 @@ export async function executeModeGatedTool(
           ok: res.ok,
         });
         return { ok: res.ok, output: res.summary };
+      }
+      case 'verify_web_file': {
+        const parsed = VerifyWebFileSchema.parse(rawArgs);
+        const res = executeVerifyWebFile(parsed);
+        return {
+          ok: res.ok,
+          output: res.output,
+          webVerify: { path: res.path, passed: res.ok, summary: res.summary },
+        };
       }
       default:
         return { ok: false, output: `Unknown tool "${name}".` };
