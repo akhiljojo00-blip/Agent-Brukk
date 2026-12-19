@@ -19,6 +19,28 @@ export const SettingsSchema = z.object({
   responseStyle: z.enum(['concise', 'balanced', 'detailed']).default('concise'),
   selectedModel: z.string().max(120).default('auto'),
   fallbackOnPinnedRateLimit: z.boolean().default(true),
+  themePreset: z
+    .enum([
+      'obsidian-gold',
+      'claude-warm',
+      'antigravity-mono',
+      'midnight-sapphire',
+      'emerald-studio',
+      'custom',
+    ])
+    .default('obsidian-gold'),
+  customAccentHex: z
+    .string()
+    .regex(/^#[0-9a-fA-F]{6}$/, 'Must be #RRGGBB hex')
+    .default('#F59E0B'),
+  surfaceContrast: z.enum(['soft', 'obsidian', 'high-contrast']).default('obsidian'),
+  uiFont: z.enum(['inter', 'geist', 'plus-jakarta', 'system']).default('inter'),
+  codeFont: z.enum(['jetbrains-mono', 'fira-code', 'cascadia', 'system-mono']).default('jetbrains-mono'),
+  baseFontSize: z.number().int().min(12).max(18).default(14),
+  codeFontSize: z.number().int().min(11).max(17).default(13),
+  lineHeight: z.enum(['compact', 'normal', 'relaxed']).default('normal'),
+  bodyWeight: z.union([z.literal(400), z.literal(500), z.literal(600)]).default(400),
+  headingWeight: z.union([z.literal(600), z.literal(700), z.literal(800)]).default(700),
 });
 
 export type AppSettings = z.infer<typeof SettingsSchema>;

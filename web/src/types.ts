@@ -271,6 +271,18 @@ export interface ImageAttachment {
   name: string;
 }
 
+export type ThemePreset =
+  | 'obsidian-gold'
+  | 'claude-warm'
+  | 'antigravity-mono'
+  | 'midnight-sapphire'
+  | 'emerald-studio'
+  | 'custom';
+export type SurfaceContrast = 'soft' | 'obsidian' | 'high-contrast';
+export type UiFont = 'inter' | 'geist' | 'plus-jakarta' | 'system';
+export type CodeFont = 'jetbrains-mono' | 'fira-code' | 'cascadia' | 'system-mono';
+export type LineHeightMode = 'compact' | 'normal' | 'relaxed';
+
 export interface AppSettings {
   autonomyMode: AutonomyMode;
   maxSteps: number;
@@ -283,6 +295,16 @@ export interface AppSettings {
   responseStyle: ResponseStyle;
   selectedModel: string;
   fallbackOnPinnedRateLimit: boolean;
+  themePreset: ThemePreset;
+  customAccentHex: string;
+  surfaceContrast: SurfaceContrast;
+  uiFont: UiFont;
+  codeFont: CodeFont;
+  baseFontSize: number;
+  codeFontSize: number;
+  lineHeight: LineHeightMode;
+  bodyWeight: 400 | 500 | 600;
+  headingWeight: 600 | 700 | 800;
 }
 
 export type ModelHealthStatus = 'healthy' | 'cooldown' | 'exhausted' | 'unavailable';

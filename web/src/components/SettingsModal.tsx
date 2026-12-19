@@ -28,13 +28,22 @@ import {
 } from '../api';
 import type {
   AppSettings,
+  CodeFont,
+  LineHeightMode,
   McpStatusResponse,
   ProviderId,
   ProviderInfo,
   ResponseStyle,
-  ThemeAccent,
+  SurfaceContrast,
+  ThemePreset,
   UiDensity,
+  UiFont,
 } from '../types';
+import {
+  THEME_PRESETS,
+  applyThemeToRoot,
+  computeContrastForeground,
+} from '../utils/themeEngine';
 
 type SettingsTab = 'general' | 'models' | 'rules' | 'mcp' | 'appearance';
 
@@ -91,6 +100,12 @@ export function SettingsModal({
   useEffect(() => {
     setDraft(settings);
   }, [settings]);
+
+  useEffect(() => {
+    if (open) {
+      applyThemeToRoot(draft);
+    }
+  }, [open, draft]);
 
   useEffect(() => {
     if (!open) return;
@@ -397,6 +412,23 @@ export function SettingsModal({
                     checked={draft.stickyModel}
                     onChange={(e) =>
                       setDraft((d) => ({ ...d, stickyModel: e.target.checked }))
+                    }
+                    className="h-4 w-4 accent-[var(--accent)]"
+                  />
+                </label>
+
+                <label className="flex cursor-pointer items-center justify-between rounded-md border border-[#242C37] bg-[#0B0E12] p-4 text-xs sm:col-span-2">
+                  <div>
+                    <p className="font-semibold text-[#E6EDF3]">Fallback on Pinned Rate Limit</p>
+                    <p className="text-[11px] text-[#8B949E]">
+                      When a manually pinned model hits 429/503, automatically fall back to Auto routing
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={draft.fallbackOnPinnedRateLimit}
+                    onChange={(e) =>
+                      setDraft((d) => ({ ...d, fallbackOnPinnedRateLimit: e.target.checked }))
                     }
                     className="h-4 w-4 accent-[var(--accent)]"
                   />
@@ -732,55 +764,329 @@ export function SettingsModal({
           )}
 
           {tab === 'appearance' && (
-            <div className="space-y-5">
+            <div className="space-y-4">
+              {/* Theme Presets & Custom Accent */}
               <div className="rounded-md border border-[#242C37] bg-[#0B0E12] p-4">
-                <p className="text-xs font-semibold text-[#E6EDF3]">Theme Accent</p>
-                <div className="mt-3 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-                  {(
-                    [
-                      { id: 'gold', label: 'Solar Gold', hex: '#E58A3C' },
-                      { id: 'sapphire', label: 'Midnight Sapphire', hex: '#3B82F6' },
-                      { id: 'emerald', label: 'Emerald', hex: '#10B981' },
-                    ] as Array<{ id: ThemeAccent; label: string; hex: string }>
-                  ).map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => void handleSaveSettings({ themeAccent: item.id })}
-                      className={`flex items-center gap-2.5 rounded-md border px-3 py-2.5 text-xs font-medium transition ${
-                        draft.themeAccent === item.id
-                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[#E6EDF3]'
-                          : 'border-[#242C37] bg-[#13171D] text-[#8B949E]'
-                      }`}
-                    >
-                      <span
-                        className="h-3.5 w-3.5 rounded-full"
-                        style={{ backgroundColor: item.hex }}
-                      />
-                      {item.label}
-                    </button>
-                  ))}
+                <p className="text-xs font-semibold text-[#E6EDF3]">Theme Preset &amp; Accent</p>
+                <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {(Object.keys(THEME_PRESETS) as Array<Exclude<ThemePreset, 'custom'>>).map(
+                    (presetId) => {
+                      const item = THEME_PRESETS[presetId];
+                      return (
+                        <button
+                          key={presetId}
+                          type="button"
+                          onClick={() =>
+                            setDraft((d) => ({ ...d, themePreset: presetId }))
+                          }
+                          className={`flex items-center gap-2 rounded-md border px-2.5 py-2 text-xs font-medium transition ${
+                            draft.themePreset === presetId
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[#E6EDF3]'
+                              : 'border-[#242C37] bg-[#13171D] text-[#8B949E] hover:text-[#E6EDF3]'
+                          }`}
+                        >
+                          <span
+                            className="h-3 w-3 shrink-0 rounded-full border border-white/20"
+                            style={{ backgroundColor: item.accent }}
+                          />
+                          <span className="truncate">{item.label}</span>
+                        </button>
+                      );
+                    },
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setDraft((d) => ({ ...d, themePreset: 'custom' }))}
+                    className={`flex items-center gap-2 rounded-md border px-2.5 py-2 text-xs font-medium transition ${
+                      draft.themePreset === 'custom'
+                        ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[#E6EDF3]'
+                        : 'border-[#242C37] bg-[#13171D] text-[#8B949E] hover:text-[#E6EDF3]'
+                    }`}
+                  >
+                    <span
+                      className="h-3 w-3 shrink-0 rounded-full border border-white/20"
+                      style={{ backgroundColor: draft.customAccentHex }}
+                    />
+                    <span>Custom Hex</span>
+                  </button>
+                </div>
+
+                {draft.themePreset === 'custom' && (
+                  <div className="mt-3 flex flex-wrap items-center gap-2.5">
+                    <input
+                      type="color"
+                      aria-label="Custom accent color"
+                      value={
+                        /^#[0-9a-fA-F]{6}$/.test(draft.customAccentHex)
+                          ? draft.customAccentHex
+                          : '#F59E0B'
+                      }
+                      onChange={(e) =>
+                        setDraft((d) => ({ ...d, customAccentHex: e.target.value }))
+                      }
+                      className="h-8 w-10 cursor-pointer rounded border border-[#242C37] bg-[#13171D]"
+                    />
+                    <input
+                      type="text"
+                      value={draft.customAccentHex}
+                      onChange={(e) =>
+                        setDraft((d) => ({ ...d, customAccentHex: e.target.value }))
+                      }
+                      placeholder="#F59E0B"
+                      className="w-28 rounded border border-[#242C37] bg-[#13171D] px-2.5 py-1 font-mono text-xs text-[#E6EDF3] focus:border-[var(--accent)] focus:outline-none"
+                    />
+                    <span className="text-[11px] text-[#8B949E]">
+                      Auto contrast text: {computeContrastForeground(draft.customAccentHex)}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {/* Surface Contrast & Density */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="rounded-md border border-[#242C37] bg-[#0B0E12] p-4">
+                  <p className="text-xs font-semibold text-[#E6EDF3]">Surface Contrast</p>
+                  <div className="mt-2.5 grid grid-cols-3 gap-1.5">
+                    {(['soft', 'obsidian', 'high-contrast'] as SurfaceContrast[]).map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        onClick={() => setDraft((d) => ({ ...d, surfaceContrast: c }))}
+                        className={`rounded border px-2 py-1.5 text-[11px] font-medium capitalize transition ${
+                          draft.surfaceContrast === c
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[#E6EDF3]'
+                            : 'border-[#242C37] bg-[#13171D] text-[#8B949E]'
+                        }`}
+                      >
+                        {c === 'high-contrast' ? 'High' : c}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-md border border-[#242C37] bg-[#0B0E12] p-4">
+                  <p className="text-xs font-semibold text-[#E6EDF3]">UI Density</p>
+                  <div className="mt-2.5 grid grid-cols-2 gap-1.5">
+                    {(['comfortable', 'compact'] as UiDensity[]).map((density) => (
+                      <button
+                        key={density}
+                        type="button"
+                        onClick={() => setDraft((d) => ({ ...d, uiDensity: density }))}
+                        className={`rounded border px-2 py-1.5 text-[11px] font-medium capitalize transition ${
+                          draft.uiDensity === density
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[#E6EDF3]'
+                            : 'border-[#242C37] bg-[#13171D] text-[#8B949E]'
+                        }`}
+                      >
+                        {density}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
 
-              <div className="rounded-md border border-[#242C37] bg-[#0B0E12] p-4">
-                <p className="text-xs font-semibold text-[#E6EDF3]">UI Density</p>
-                <div className="mt-3 grid grid-cols-2 gap-2.5">
-                  {(['comfortable', 'compact'] as UiDensity[]).map((density) => (
-                    <button
-                      key={density}
-                      type="button"
-                      onClick={() => void handleSaveSettings({ uiDensity: density })}
-                      className={`rounded-md border px-3 py-2 text-xs font-medium capitalize transition ${
-                        draft.uiDensity === density
-                          ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[#E6EDF3]'
-                          : 'border-[#242C37] bg-[#13171D] text-[#8B949E]'
-                      }`}
+              {/* Typography Controls */}
+              <div className="rounded-md border border-[#242C37] bg-[#0B0E12] p-4 space-y-3">
+                <p className="text-xs font-semibold text-[#E6EDF3]">Typography</p>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="text-[11px] text-[#8B949E]">UI Font</label>
+                    <select
+                      value={draft.uiFont}
+                      onChange={(e) =>
+                        setDraft((d) => ({ ...d, uiFont: e.target.value as UiFont }))
+                      }
+                      className="mt-1 w-full rounded border border-[#242C37] bg-[#13171D] px-2.5 py-1.5 text-xs text-[#E6EDF3]"
                     >
-                      {density}
-                    </button>
-                  ))}
+                      <option value="inter">Inter</option>
+                      <option value="geist">Geist</option>
+                      <option value="plus-jakarta">Plus Jakarta Sans</option>
+                      <option value="system">System UI</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-[#8B949E]">Code Font</label>
+                    <select
+                      value={draft.codeFont}
+                      onChange={(e) =>
+                        setDraft((d) => ({ ...d, codeFont: e.target.value as CodeFont }))
+                      }
+                      className="mt-1 w-full rounded border border-[#242C37] bg-[#13171D] px-2.5 py-1.5 text-xs text-[#E6EDF3]"
+                    >
+                      <option value="jetbrains-mono">JetBrains Mono</option>
+                      <option value="fira-code">Fira Code</option>
+                      <option value="cascadia">Cascadia Code</option>
+                      <option value="system-mono">System Mono</option>
+                    </select>
+                  </div>
                 </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <div className="flex justify-between text-[11px]">
+                      <span className="text-[#8B949E]">Base Font Size</span>
+                      <span className="font-mono text-[var(--accent)]">{draft.baseFontSize}px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={12}
+                      max={18}
+                      value={draft.baseFontSize}
+                      onChange={(e) =>
+                        setDraft((d) => ({ ...d, baseFontSize: Number(e.target.value) }))
+                      }
+                      className="mt-1.5 w-full accent-[var(--accent)]"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex justify-between text-[11px]">
+                      <span className="text-[#8B949E]">Code Font Size</span>
+                      <span className="font-mono text-[var(--accent)]">{draft.codeFontSize}px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={11}
+                      max={17}
+                      value={draft.codeFontSize}
+                      onChange={(e) =>
+                        setDraft((d) => ({ ...d, codeFontSize: Number(e.target.value) }))
+                      }
+                      className="mt-1.5 w-full accent-[var(--accent)]"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div>
+                    <label className="text-[11px] text-[#8B949E]">Line Height</label>
+                    <select
+                      value={draft.lineHeight}
+                      onChange={(e) =>
+                        setDraft((d) => ({ ...d, lineHeight: e.target.value as LineHeightMode }))
+                      }
+                      className="mt-1 w-full rounded border border-[#242C37] bg-[#13171D] px-2 py-1 text-xs text-[#E6EDF3]"
+                    >
+                      <option value="compact">Compact</option>
+                      <option value="normal">Normal</option>
+                      <option value="relaxed">Relaxed</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-[#8B949E]">Body Weight</label>
+                    <select
+                      value={draft.bodyWeight}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          bodyWeight: Number(e.target.value) as 400 | 500 | 600,
+                        }))
+                      }
+                      className="mt-1 w-full rounded border border-[#242C37] bg-[#13171D] px-2 py-1 text-xs text-[#E6EDF3]"
+                    >
+                      <option value={400}>400 (Regular)</option>
+                      <option value={500}>500 (Medium)</option>
+                      <option value={600}>600 (Semibold)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[11px] text-[#8B949E]">Heading Weight</label>
+                    <select
+                      value={draft.headingWeight}
+                      onChange={(e) =>
+                        setDraft((d) => ({
+                          ...d,
+                          headingWeight: Number(e.target.value) as 600 | 700 | 800,
+                        }))
+                      }
+                      className="mt-1 w-full rounded border border-[#242C37] bg-[#13171D] px-2 py-1 text-xs text-[#E6EDF3]"
+                    >
+                      <option value={600}>600 (Semibold)</option>
+                      <option value={700}>700 (Bold)</option>
+                      <option value={800}>800 (Extrabold)</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* Live Preview Card */}
+              <div
+                className="rounded-md border p-3.5"
+                style={{
+                  backgroundColor: 'var(--bg-panel)',
+                  borderColor: 'var(--border-subtle)',
+                }}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-display text-sm text-[#E6EDF3]">
+                    Live Typography &amp; Contrast Preview
+                  </h3>
+                  <span
+                    className="rounded px-2.5 py-1 text-[11px] font-semibold"
+                    style={{
+                      backgroundColor: 'var(--accent)',
+                      color: 'var(--accent-fg)',
+                    }}
+                  >
+                    Primary Action
+                  </span>
+                </div>
+                <p className="mt-1.5 text-[#C9D1D9]">
+                  Agent Brukk edits <code className="rounded bg-black/30 px-1">router.ts</code> with
+                  minimal diffs and verifies builds automatically.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const resetPatch: Partial<AppSettings> = {
+                      themePreset: 'obsidian-gold',
+                      customAccentHex: '#F59E0B',
+                      surfaceContrast: 'obsidian',
+                      uiFont: 'inter',
+                      codeFont: 'jetbrains-mono',
+                      baseFontSize: 14,
+                      codeFontSize: 13,
+                      lineHeight: 'normal',
+                      bodyWeight: 400,
+                      headingWeight: 700,
+                      uiDensity: 'comfortable',
+                    };
+                    setDraft((d) => ({ ...d, ...resetPatch }));
+                    void handleSaveSettings(resetPatch);
+                  }}
+                  className="rounded-md border border-[#242C37] bg-[#13171D] px-3 py-1.5 text-xs text-[#C9D1D9] hover:text-white"
+                >
+                  Reset to Default
+                </button>
+                <button
+                  type="button"
+                  disabled={savingSettings}
+                  onClick={() =>
+                    void handleSaveSettings({
+                      themePreset: draft.themePreset,
+                      customAccentHex: draft.customAccentHex,
+                      surfaceContrast: draft.surfaceContrast,
+                      uiFont: draft.uiFont,
+                      codeFont: draft.codeFont,
+                      baseFontSize: draft.baseFontSize,
+                      codeFontSize: draft.codeFontSize,
+                      lineHeight: draft.lineHeight,
+                      bodyWeight: draft.bodyWeight,
+                      headingWeight: draft.headingWeight,
+                      uiDensity: draft.uiDensity,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 rounded-md px-4 py-1.5 text-xs font-semibold transition disabled:opacity-50"
+                  style={{
+                    backgroundColor: 'var(--accent)',
+                    color: 'var(--accent-fg)',
+                  }}
+                >
+                  {savingSettings && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  Save Appearance
+                </button>
               </div>
             </div>
           )}

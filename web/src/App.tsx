@@ -67,6 +67,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { ToolCallCard } from './components/ToolCallCard';
 import { UnlockModal } from './components/UnlockModal';
 import { UsageInspector } from './components/UsageInspector';
+import { applyThemeToRoot } from './utils/themeEngine';
 import type {
   AgentMode,
   AppSettings,
@@ -177,6 +178,16 @@ const DEFAULT_SETTINGS: AppSettings = {
   responseStyle: 'concise',
   selectedModel: 'auto',
   fallbackOnPinnedRateLimit: true,
+  themePreset: 'obsidian-gold',
+  customAccentHex: '#F59E0B',
+  surfaceContrast: 'obsidian',
+  uiFont: 'inter',
+  codeFont: 'jetbrains-mono',
+  baseFontSize: 14,
+  codeFontSize: 13,
+  lineHeight: 'normal',
+  bodyWeight: 400,
+  headingWeight: 700,
 };
 
 function flattenFilePaths(nodes: FileTreeNode[]): string[] {
@@ -362,6 +373,10 @@ export function App() {
       setRefreshingUsage(false);
     }
   }, []);
+
+  useEffect(() => {
+    applyThemeToRoot(settings);
+  }, [settings]);
 
   useEffect(() => {
     setUnauthorizedHandler(() => setUnlockOpen(true));

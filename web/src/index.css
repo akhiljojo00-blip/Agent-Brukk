@@ -21,24 +21,38 @@
   }
 
   :root {
-    --font-sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --accent-fg: #0B0E12;
+    --bg-canvas: #0B0E12;
+    --bg-panel: #10141A;
+    --border-subtle: #1F2631;
+    --font-sans: 'Inter', 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, sans-serif;
     --font-display: 'Space Grotesk', 'IBM Plex Sans', sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+    --base-font-size: 14px;
+    --code-font-size: 13px;
+    --line-height: 1.6;
+    --body-weight: 400;
+    --heading-weight: 700;
   }
 
   body {
     font-family: var(--font-sans);
-    background-color: #0B0E12;
+    font-size: var(--base-font-size);
+    font-weight: var(--body-weight);
+    line-height: var(--line-height);
+    background-color: var(--bg-canvas);
     color: #E6EDF3;
     overflow: hidden;
   }
 
   code, pre, .font-mono {
     font-family: var(--font-mono);
+    font-size: var(--code-font-size);
   }
 
   h1, h2, h3, .font-display {
     font-family: var(--font-display);
+    font-weight: var(--heading-weight);
   }
 }
 
