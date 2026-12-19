@@ -91,6 +91,29 @@ export interface WorkspaceResponse {
   plan: SavedPlan | null;
 }
 
+export interface ExecutionTimelineEntry {
+  agent: 'VisionAnalyst' | 'CodebaseExplorer' | 'Implementer' | 'Verifier';
+  role: string;
+  model: string;
+  durationMs: number;
+  tokensUsed: number;
+  status: 'ok' | 'failed' | 'skipped';
+}
+
+export interface ExecutionReport {
+  tier: 0 | 1;
+  summary: string;
+  timeline: ExecutionTimelineEntry[];
+  filesModified: Array<{ path: string; additions: number; deletions: number }>;
+  verifications: Array<{ command: string; passed: boolean; summary: string }>;
+  efficiency: {
+    totalTokens: number;
+    tokensSavedEstimate: number;
+    failovers: number;
+    remainingCapacityStatus: 'high' | 'medium' | 'low' | 'critical';
+  };
+}
+
 export type AgentEvent =
   | { type: 'thinking'; step: number; mode: AgentMode; role: TaskRole }
   | { type: 'router_failover'; step: number; attempts: FailoverAttempt[] }
@@ -144,6 +167,20 @@ export type AgentEvent =
       note?: string;
     }
   | {
+      type: 'phase_start';
+      phase: 'VisionAnalyst' | 'CodebaseExplorer' | 'Implementer' | 'Verifier';
+      role: string;
+    }
+  | {
+      type: 'phase_done';
+      phase: 'VisionAnalyst' | 'CodebaseExplorer' | 'Implementer' | 'Verifier';
+      role: string;
+      model: string;
+      durationMs: number;
+      tokensUsed: number;
+      status: 'ok' | 'failed' | 'skipped';
+    }
+  | {
       type: 'vision_spec';
       spec: string;
       providerId: ProviderId;
@@ -160,6 +197,7 @@ export type AgentEvent =
       verificationPassed?: boolean | null;
       checkpointId?: string;
       tokensSavedEstimate?: number;
+      executionReport?: ExecutionReport;
     };
 
 export interface TerminalEntry {

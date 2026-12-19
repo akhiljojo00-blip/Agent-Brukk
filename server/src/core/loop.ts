@@ -16,7 +16,17 @@ import {
   compactToolOutputs,
   semanticCompactHistory,
 } from './contextCompressor.js';
+import {
+  type ExecutionReport,
+  type ExecutionTimelineEntry,
+  type ExecutionVerificationStat,
+  buildExecutionReport,
+  classifyTaskComplexity,
+  countDiffLines,
+} from './orchestrator.js';
 import { getSettings } from './settingsStore.js';
+import { runExploreSubagent } from './subAgent.js';
+import { usageTracker } from './usageTracker.js';
 import { extractVisualSpec } from './visionPipeline.js';
 import {
   type SkillSource,
@@ -116,6 +126,20 @@ export type AgentEvent =
       note?: string;
     }
   | {
+      type: 'phase_start';
+      phase: 'VisionAnalyst' | 'CodebaseExplorer' | 'Implementer' | 'Verifier';
+      role: string;
+    }
+  | {
+      type: 'phase_done';
+      phase: 'VisionAnalyst' | 'CodebaseExplorer' | 'Implementer' | 'Verifier';
+      role: string;
+      model: string;
+      durationMs: number;
+      tokensUsed: number;
+      status: 'ok' | 'failed' | 'skipped';
+    }
+  | {
       type: 'vision_spec';
       spec: string;
       providerId: ProviderId;
@@ -132,6 +156,7 @@ export type AgentEvent =
       verificationPassed: boolean | null;
       checkpointId?: string;
       tokensSavedEstimate?: number;
+      executionReport?: ExecutionReport;
     };
 
 export interface ChatTurnInput {
@@ -449,16 +474,53 @@ export async function runAgentLoop(
 
   const pinnedContext = extractPinnedFileContext(effectivePrompt);
   const hasImages = Boolean(input.images && input.images.length > 0);
+  const complexity = classifyTaskComplexity({
+    prompt: effectivePrompt,
+    mode: input.mode,
+    hasImages,
+    hasPinnedFiles: Boolean(pinnedContext),
+    economyMode: input.economyMode,
+  });
+
+  const timeline: ExecutionTimelineEntry[] = [];
+  const verifications: ExecutionVerificationStat[] = [];
+  const fileStatsMap = new Map<string, { additions: number; deletions: number }>();
+  let totalTokens = 0;
+  let failoverCount = 0;
+  let tokensSavedEstimate = 0;
+
   let userMessageContent: OpenAI.Chat.Completions.ChatCompletionUserMessageParam['content'] =
     effectivePrompt;
 
   // Vision-Once-Then-Handoff: extract a structured Visual Spec once, then strip raw base64 payloads
   if (hasImages && input.images) {
     emit({ type: 'thinking', step: 0, mode: input.mode, role: 'vision' });
+    emit({ type: 'phase_start', phase: 'VisionAnalyst', role: 'vision' });
     const visionResult = await extractVisualSpec({
       prompt: effectivePrompt,
       images: input.images,
       signal: input.signal,
+    });
+    const visionTokens = visionResult.usage?.totalTokens ?? 0;
+    totalTokens += visionTokens;
+    failoverCount += visionResult.trace.filter((t) => t.status === 'failed').length;
+    const visionModel = `${visionResult.providerId}:${visionResult.modelId}`;
+    timeline.push({
+      agent: 'VisionAnalyst',
+      role: 'vision',
+      model: visionModel,
+      durationMs: visionResult.latencyMs,
+      tokensUsed: visionTokens,
+      status: 'ok',
+    });
+    emit({
+      type: 'phase_done',
+      phase: 'VisionAnalyst',
+      role: 'vision',
+      model: visionModel,
+      durationMs: visionResult.latencyMs,
+      tokensUsed: visionTokens,
+      status: 'ok',
     });
     emit({
       type: 'vision_spec',
@@ -475,7 +537,50 @@ export async function runAgentLoop(
       latencyMs: visionResult.latencyMs,
       usage: visionResult.usage,
     });
-    userMessageContent = `${effectivePrompt}\n\n<visual_spec source="${visionResult.providerId}:${visionResult.modelId}">\n${visionResult.spec}\n</visual_spec>`;
+    userMessageContent = `${effectivePrompt}\n\n<visual_spec source="${visionModel}">\n${visionResult.spec}\n</visual_spec>`;
+  }
+
+  // Tier 1 CodebaseExplorer phase for multi-file tasks without pinned @files
+  if (complexity.tier === 1 && complexity.shouldPreExplore) {
+    emit({ type: 'phase_start', phase: 'CodebaseExplorer', role: 'fast' });
+    const expStart = Date.now();
+    try {
+      const exp = await runExploreSubagent(
+        { query: `Locate relevant files, entrypoints, and symbols for: ${effectivePrompt.slice(0, 400)}` },
+        input.signal,
+      );
+      const expMs = Date.now() - expStart;
+      timeline.push({
+        agent: 'CodebaseExplorer',
+        role: 'fast',
+        model: 'subagent:fast',
+        durationMs: expMs,
+        tokensUsed: 0,
+        status: exp.ok ? 'ok' : 'failed',
+      });
+      emit({
+        type: 'phase_done',
+        phase: 'CodebaseExplorer',
+        role: 'fast',
+        model: 'subagent:fast',
+        durationMs: expMs,
+        tokensUsed: 0,
+        status: exp.ok ? 'ok' : 'failed',
+      });
+      if (exp.ok && exp.summary) {
+        userMessageContent = `${typeof userMessageContent === 'string' ? userMessageContent : effectivePrompt}\n\n<codebase_explorer>\n${exp.summary}\n</codebase_explorer>`;
+      }
+    } catch {
+      const expMs = Date.now() - expStart;
+      timeline.push({
+        agent: 'CodebaseExplorer',
+        role: 'fast',
+        model: 'subagent:fast',
+        durationMs: expMs,
+        tokensUsed: 0,
+        status: 'failed',
+      });
+    }
   }
 
   const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
@@ -503,12 +608,45 @@ export async function runAgentLoop(
   let verificationNudged = false;
   let goalRetries = 0;
   let stickyModelKey: string | undefined;
-  let tokensSavedEstimate = 0;
   const modifiedFiles = new Set<string>();
   let verificationPassed: boolean | null = null;
+  const implStartMs = Date.now();
+  let implTokens = 0;
+  let implModel = activePinnedModel;
 
   const effectiveVerification = () =>
     dirtySinceLastVerify ? (verificationPassed === false ? false : null) : verificationPassed;
+
+  const finalizeReport = (
+    reason: 'completed' | 'max_steps' | 'aborted',
+    implStatus: 'ok' | 'failed',
+  ): ExecutionReport => {
+    const implEntry: ExecutionTimelineEntry = {
+      agent: 'Implementer',
+      role,
+      model: implModel,
+      durationMs: Date.now() - implStartMs,
+      tokensUsed: implTokens,
+      status: implStatus,
+    };
+    const fullTimeline = [...timeline, implEntry];
+    const snap = usageTracker.getUsageSnapshot(smartRouter.getCooldowns());
+    return buildExecutionReport({
+      tier: complexity.tier,
+      reason,
+      timeline: fullTimeline,
+      fileStatsMap,
+      verifications,
+      totalTokens,
+      tokensSavedEstimate,
+      failovers: failoverCount,
+      remainingCapacityStatus: snap.capacitySummary.status,
+    });
+  };
+
+  if (complexity.tier === 1) {
+    emit({ type: 'phase_start', phase: 'Implementer', role });
+  }
 
   try {
     for (let step = 1; step <= maxSteps; step++) {
@@ -524,6 +662,7 @@ export async function runAgentLoop(
           verificationPassed: effectiveVerification(),
           ...(checkpoint?.hasChanges ? { checkpointId: checkpoint.id } : {}),
           ...(tokensSavedEstimate > 0 ? { tokensSavedEstimate } : {}),
+          executionReport: finalizeReport('aborted', 'failed'),
         });
         return { runId: tracer.runId, stepsUsed: step - 1, finalStatus: 'aborted' };
       }
@@ -572,6 +711,10 @@ export async function runAgentLoop(
       });
 
       stickyModelKey = `${completion.providerId}:${completion.modelId}`;
+      implModel = stickyModelKey;
+      const stepTokens = completion.usage?.totalTokens ?? 0;
+      totalTokens += stepTokens;
+      implTokens += stepTokens;
 
       const successAttempt = completion.trace.find((t) => t.status === 'success');
       tracer.logLlmRequest({
@@ -585,6 +728,7 @@ export async function runAgentLoop(
 
       const failedAttempts = completion.trace.filter((t) => t.status === 'failed');
       if (failedAttempts.length > 0) {
+        failoverCount += failedAttempts.length;
         for (const failed of failedAttempts) {
           tracer.logFailover({
             step,
@@ -658,6 +802,17 @@ export async function runAgentLoop(
           providerId: completion.providerId,
           modelId: completion.modelId,
         });
+        if (complexity.tier === 1) {
+          emit({
+            type: 'phase_done',
+            phase: 'Implementer',
+            role,
+            model: implModel,
+            durationMs: Date.now() - implStartMs,
+            tokensUsed: implTokens,
+            status: 'ok',
+          });
+        }
         tracer.logRunEnd(step, 'completed');
         emit({
           type: 'done',
@@ -668,6 +823,7 @@ export async function runAgentLoop(
           verificationPassed: effectiveVerification(),
           ...(checkpoint?.hasChanges ? { checkpointId: checkpoint.id } : {}),
           ...(tokensSavedEstimate > 0 ? { tokensSavedEstimate } : {}),
+          executionReport: finalizeReport('completed', 'ok'),
         });
         return { runId: tracer.runId, stepsUsed: step, finalStatus: 'completed' };
       }
@@ -690,6 +846,7 @@ export async function runAgentLoop(
             verificationPassed: effectiveVerification(),
             ...(checkpoint?.hasChanges ? { checkpointId: checkpoint.id } : {}),
             ...(tokensSavedEstimate > 0 ? { tokensSavedEstimate } : {}),
+            executionReport: finalizeReport('aborted', 'failed'),
           });
           return { runId: tracer.runId, stepsUsed: step, finalStatus: 'aborted' };
         }
@@ -769,10 +926,23 @@ export async function runAgentLoop(
           verificationNudged = false;
           verificationPassed = null;
           modifiedFiles.add(result.diff.path);
+          const counts = countDiffLines(result.diff.preview);
+          const prevStats = fileStatsMap.get(result.diff.path) ?? { additions: 0, deletions: 0 };
+          fileStatsMap.set(result.diff.path, {
+            additions: prevStats.additions + counts.additions,
+            deletions: prevStats.deletions + counts.deletions,
+          });
           if (result.hooks && result.hooks.length > 0) {
             const hooksOk = result.hooks.every((h) => h.ok);
             dirtySinceLastVerify = !hooksOk;
             verificationPassed = hooksOk;
+            for (const h of result.hooks) {
+              verifications.push({
+                command: `hook:${h.name}`,
+                passed: h.ok,
+                summary: h.ok ? 'Passed' : 'Failed',
+              });
+            }
           }
           emit({ type: 'diff_applied', path: result.diff.path, preview: result.diff.preview });
         }
@@ -781,6 +951,9 @@ export async function runAgentLoop(
           verificationNudged = false;
           verificationPassed = null;
           modifiedFiles.add(result.deletedPath);
+          if (!fileStatsMap.has(result.deletedPath)) {
+            fileStatsMap.set(result.deletedPath, { additions: 0, deletions: 1 });
+          }
           emit({ type: 'file_deleted', path: result.deletedPath });
         }
         if (result.terminal) {
@@ -788,6 +961,13 @@ export async function runAgentLoop(
           if (isVerificationCommand(result.terminal.command)) {
             dirtySinceLastVerify = !cmdOk;
             verificationPassed = cmdOk;
+            verifications.push({
+              command: result.terminal.command,
+              passed: cmdOk,
+              summary: result.terminal.timedOut
+                ? 'Timed out'
+                : `Exit code ${result.terminal.exitCode ?? 'unknown'}`,
+            });
           }
           emit({ type: 'terminal_output', ...result.terminal });
         }
@@ -819,6 +999,7 @@ export async function runAgentLoop(
       verificationPassed: effectiveVerification(),
       ...(checkpoint?.hasChanges ? { checkpointId: checkpoint.id } : {}),
       ...(tokensSavedEstimate > 0 ? { tokensSavedEstimate } : {}),
+      executionReport: finalizeReport('max_steps', 'failed'),
     });
     return { runId: tracer.runId, stepsUsed: maxSteps, finalStatus: 'max_steps' };
   } catch (err) {
